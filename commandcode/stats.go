@@ -19,16 +19,19 @@ type windowStatus struct {
 
 // accountStatus is one credential's live row.
 type accountStatus struct {
-	Name        string       `json:"name"`
-	Home        string       `json:"home,omitempty"`
-	Available   bool         `json:"available"`
-	Reason      string       `json:"reason,omitempty"`
-	InFlight    int          `json:"inFlight"`
-	Sessions    int          `json:"sessions"`
-	FiveHour    windowStatus `json:"fiveHour"`
-	Weekly      windowStatus `json:"weekly"`
-	RefreshedAt string       `json:"refreshedAt,omitempty"`
-	LastError   string       `json:"lastError,omitempty"`
+	Name      string       `json:"name"`
+	Home      string       `json:"home,omitempty"`
+	Available bool         `json:"available"`
+	Reason    string       `json:"reason,omitempty"`
+	InFlight  int          `json:"inFlight"`
+	Sessions  int          `json:"sessions"`
+	FiveHour  windowStatus `json:"fiveHour"`
+	Weekly    windowStatus `json:"weekly"`
+	// Credits is null until a refresh reports a balance, so "unknown" and "zero
+	// credits left" stay distinguishable.
+	Credits     *float64 `json:"credits"`
+	RefreshedAt string   `json:"refreshedAt,omitempty"`
+	LastError   string   `json:"lastError,omitempty"`
 }
 
 // accountsResponse is GET /v1/accounts.
@@ -86,6 +89,7 @@ func ServeAccounts(w http.ResponseWriter, r *http.Request, pools []*AccountPool,
 				Sessions:    counts[stat.Name],
 				FiveHour:    windowStatusOf(stat.FiveHour),
 				Weekly:      windowStatusOf(stat.Weekly),
+				Credits:     stat.Credits,
 				RefreshedAt: formatStamp(stat.RefreshedAt),
 				LastError:   stat.LastError,
 			})

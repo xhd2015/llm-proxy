@@ -62,8 +62,14 @@ func (w WindowUsage) Remaining() float64 {
 type CreditSnapshot struct {
 	FiveHour WindowUsage
 	Weekly   WindowUsage
-	Exceeded bool
-	Reason   string
+	// Credits is the total balance (monthly + purchased + free) the credits
+	// endpoint reported. CreditsKnown separates "no credits left" from "the
+	// endpoint never answered", which decides how long a refusal parks the
+	// account.
+	Credits      float64
+	CreditsKnown bool
+	Exceeded     bool
+	Reason       string
 }
 
 // UsageFetcher reads an account's quota. Tests replace it.
@@ -82,7 +88,15 @@ func FetchCredits(baseURL string) UsageFetcher {
 			return nil, err
 		}
 		snapshot := &CreditSnapshot{}
-		if credits == nil || credits.WindowLimits == nil {
+		if credits == nil {
+			return snapshot, nil
+		}
+		// The balance is known as soon as the payload decodes: a plan whose
+		// windowLimits is null still has a spendable balance, and treating it
+		// as unknown would hide it from the block tier.
+		snapshot.Credits = credits.Credits.MonthlyCredits + credits.Credits.PurchasedCredits + credits.Credits.FreeCredits
+		snapshot.CreditsKnown = true
+		if credits.WindowLimits == nil {
 			return snapshot, nil
 		}
 		limits := credits.WindowLimits
@@ -133,14 +147,32 @@ type account struct {
 	reason        string
 	fiveHour      WindowUsage
 	weekly        WindowUsage
+	credits       float64
+	creditsKnown  bool
 	refreshedAt   time.Time
 	lastError     string
 	cooldownUntil time.Time
 	inFlight      int
+
+	// quotaBlockedUntil parks an account the upstream refused for insufficient
+	// credits. Like cooldownUntil it is a pure time decision, so the TTL still
+	// releases the account when the credits endpoint is unreachable and the
+	// refresher keeps failing.
+	quotaBlockedUntil time.Time
+	blockReason       string
+	blockedCredits    float64
+	// refreshing keeps concurrent refusals for one account from stampeding the
+	// credits endpoint.
+	refreshing bool
+}
+
+// quotaBlockedAt reports whether the account is parked for insufficient credits.
+func (a *account) quotaBlockedAt(now time.Time) bool {
+	return now.Before(a.quotaBlockedUntil)
 }
 
 func (a *account) usable(now time.Time) bool {
-	if !a.enabled || !a.available {
+	if !a.enabled || !a.available || a.quotaBlockedAt(now) {
 		return false
 	}
 	return !now.Before(a.cooldownUntil)
@@ -160,7 +192,10 @@ type PoolOptions struct {
 	RefreshEvery time.Duration
 	Now          func() time.Time
 	Fetch        UsageFetcher
-	// DisableRefresh keeps the pool static; tests use it with an explicit Fetch.
+	// DisableRefresh stops the periodic poller and Configure's auto-refresh;
+	// tests use it with an explicit Fetch. A refusal-triggered RefreshAccount
+	// still runs, because that is a reaction to an upstream answer rather than
+	// a poll.
 	DisableRefresh bool
 	// SessionWindow and SessionTTL configure the shared session registry.
 	SessionWindow int
@@ -186,8 +221,11 @@ type AccountStat struct {
 	Sessions    int         `json:"sessions"`
 	FiveHour    WindowUsage `json:"fiveHour"`
 	Weekly      WindowUsage `json:"weekly"`
-	RefreshedAt time.Time   `json:"refreshedAt,omitempty"`
-	LastError   string      `json:"lastError,omitempty"`
+	// Credits is nil until a refresh reports a balance, so "unknown" and "zero
+	// credits left" stay distinguishable.
+	Credits     *float64  `json:"credits"`
+	RefreshedAt time.Time `json:"refreshedAt,omitempty"`
+	LastError   string    `json:"lastError,omitempty"`
 }
 
 // AccountPool owns the credentials, their quotas, and their in-flight counts.
@@ -221,6 +259,17 @@ const (
 	defaultWaitForSlot = 2 * time.Second
 	// slotPollInterval is the wait loop's granularity.
 	slotPollInterval = 50 * time.Millisecond
+	// quotaLowCreditThreshold is the balance at or below which an upstream
+	// "insufficient credits" refusal parks the account instead of only cooling
+	// it down. A healthy account refused for one oversized request must keep
+	// serving smaller ones, or a single huge max_tokens would empty the pool.
+	quotaLowCreditThreshold = 1.0
+	// quotaBlockTTL bounds the park. It is a plain time check so an unreachable
+	// credits endpoint cannot keep a recovered account out forever.
+	quotaBlockTTL = 15 * time.Minute
+	// creditRegrowth is how much the balance must grow before a parked account
+	// is trusted again: a top-up or the monthly reset.
+	creditRegrowth = 0.01
 )
 
 // NewAccountPool builds the pool and, unless disabled, starts the refresher.
@@ -359,15 +408,30 @@ func (p *AccountPool) loop() {
 // Refresh polls every account once. A failure keeps the previous availability
 // (a network blip must not take the pool down) but an auth failure disables the
 // account until it is fixed.
+//
+// The account list is copied under the lock before the fetches start: Configure
+// adds and removes accounts while holding the same mutex, so iterating the live
+// slice here would race a config reload.
 func (p *AccountPool) Refresh(ctx context.Context) {
+	type target struct {
+		name string
+		home string
+	}
+	p.mu.Lock()
+	targets := make([]target, 0, len(p.accounts))
+	for _, entry := range p.accounts {
+		targets = append(targets, target{name: entry.name, home: entry.home})
+	}
+	p.mu.Unlock()
+
 	type result struct {
 		name     string
 		snapshot *CreditSnapshot
 		err      error
 	}
-	results := make(chan result, len(p.accounts))
+	results := make(chan result, len(targets))
 	var wg sync.WaitGroup
-	for _, entry := range p.accounts {
+	for _, entry := range targets {
 		wg.Add(1)
 		go func(name, home string) {
 			defer wg.Done()
@@ -384,33 +448,92 @@ func (p *AccountPool) Refresh(ctx context.Context) {
 	defer p.mu.Unlock()
 	now := p.now()
 	for outcome := range results {
-		entry := p.byName[outcome.name]
-		if entry == nil {
-			continue
+		p.applyLocked(outcome.name, outcome.snapshot, outcome.err, now)
+	}
+}
+
+// RefreshAccount polls one account. A refusal refreshes only the account that
+// just failed, and concurrent refusals for the same account share one fetch.
+// It bypasses DisableRefresh on purpose: that switch stops the periodic poller,
+// not a reaction to a refusal.
+func (p *AccountPool) RefreshAccount(ctx context.Context, name string) {
+	p.mu.Lock()
+	entry := p.byName[name]
+	if entry == nil || entry.refreshing {
+		p.mu.Unlock()
+		return
+	}
+	entry.refreshing = true
+	home := entry.home
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		if current := p.byName[name]; current != nil {
+			current.refreshing = false
 		}
-		entry.refreshedAt = now
-		if outcome.err != nil {
-			entry.lastError = outcome.err.Error()
-			if isAuthError(outcome.err) {
-				entry.available = false
-				entry.reason = "credential rejected"
-			}
-			continue
+		p.mu.Unlock()
+	}()
+
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	snapshot, err := p.fetch(fetchCtx, home)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.applyLocked(name, snapshot, err, p.now())
+}
+
+// applyLocked folds one fetch outcome into an account. It runs under the pool's
+// mutex and is shared by the full refresh and the refusal-triggered refresh.
+func (p *AccountPool) applyLocked(name string, snapshot *CreditSnapshot, err error, now time.Time) {
+	entry := p.byName[name]
+	if entry == nil {
+		return
+	}
+	entry.refreshedAt = now
+	if err != nil {
+		// A parked account keeps the refusal that parked it: a failed poll is
+		// not evidence about its balance.
+		if !entry.quotaBlockedAt(now) {
+			entry.lastError = err.Error()
 		}
-		entry.lastError = ""
-		entry.fiveHour = outcome.snapshot.FiveHour
-		entry.weekly = outcome.snapshot.Weekly
-		switch {
-		case outcome.snapshot.Exceeded:
+		if isAuthError(err) {
 			entry.available = false
-			entry.reason = outcome.snapshot.Reason
-		case outcome.snapshot.Reason != "":
-			entry.available = true
-			entry.reason = outcome.snapshot.Reason
-		default:
-			entry.available = true
-			entry.reason = ""
+			entry.reason = "credential rejected"
 		}
+		return
+	}
+	if snapshot == nil {
+		return
+	}
+	if snapshot.CreditsKnown {
+		entry.credits = snapshot.Credits
+		entry.creditsKnown = true
+	}
+	entry.fiveHour = snapshot.FiveHour
+	entry.weekly = snapshot.Weekly
+	// A parked account returns early only when the balance itself grew: the
+	// window counters can move without a top-up, and a zero balance is what the
+	// upstream refused.
+	if entry.quotaBlockedAt(now) && snapshot.CreditsKnown && entry.credits > entry.blockedCredits+creditRegrowth {
+		entry.quotaBlockedUntil = time.Time{}
+		entry.blockReason = ""
+	}
+	switch {
+	case snapshot.Exceeded:
+		entry.available = false
+		entry.reason = snapshot.Reason
+	case snapshot.Reason != "":
+		entry.available = true
+		entry.reason = snapshot.Reason
+	default:
+		entry.available = true
+		entry.reason = ""
+	}
+	// Keep the upstream refusal text while the account is parked; a released
+	// account starts clean on its first successful refresh.
+	if !entry.quotaBlockedAt(now) {
+		entry.lastError = ""
 	}
 }
 
@@ -539,6 +662,59 @@ func (p *AccountPool) LoadBalance() bool {
 	return p.settings.LoadBalance
 }
 
+// routableLocked lists the accounts this configuration can actually route to:
+// every enabled account under load balancing, and only the selected account when
+// it is off. OutOfQuota must follow this set, or a load-balance-off pool with
+// healthy spare accounts would never report the parked selected one.
+func (p *AccountPool) routableLocked() []*account {
+	if !p.settings.LoadBalance {
+		entry := p.byName[p.settings.Selected]
+		if entry == nil {
+			return nil
+		}
+		return []*account{entry}
+	}
+	routable := make([]*account, 0, len(p.accounts))
+	for _, entry := range p.accounts {
+		if entry.enabled {
+			routable = append(routable, entry)
+		}
+	}
+	return routable
+}
+
+// OutOfQuota reports whether every routable account is parked for insufficient
+// credits. The proxy turns that into the fixed "out of credits" answer instead
+// of the generic capacity message; it must not be cached across a refresh.
+func (p *AccountPool) OutOfQuota() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	routable := p.routableLocked()
+	if len(routable) == 0 {
+		return false
+	}
+	now := p.now()
+	for _, entry := range routable {
+		if !entry.enabled || !entry.quotaBlockedAt(now) {
+			return false
+		}
+	}
+	return true
+}
+
+// quotaBlocked reports whether the named account is parked for insufficient
+// credits right now. Tests use it instead of reading the account, which the
+// refresher may be updating concurrently.
+func (p *AccountPool) quotaBlocked(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry := p.byName[name]
+	if entry == nil {
+		return false
+	}
+	return entry.quotaBlockedAt(p.now())
+}
+
 // RouteName reports which account would serve a request, for diagnostics and
 // tests; the account type itself stays private.
 func (p *AccountPool) RouteName(preferred string, exclude map[string]bool) (string, bool) {
@@ -620,6 +796,54 @@ func (p *AccountPool) Cooldown(name, reason string, d time.Duration) {
 	}
 }
 
+// QuotaRefusal is the upstream answer that says a credential has no credits
+// left. Command Code encodes it as HTTP 400 with code BAD_REQUEST, so the
+// message is the only reliable discriminator.
+type QuotaRefusal struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (r QuotaRefusal) String() string {
+	switch {
+	case r.Code != "" && r.Status != 0:
+		return fmt.Sprintf("upstream %d %s: %s", r.Status, r.Code, r.Message)
+	case r.Status != 0:
+		return fmt.Sprintf("upstream %d: %s", r.Status, r.Message)
+	default:
+		return r.Message
+	}
+}
+
+// BlockQuota reacts to a QuotaRefusal. When the account's last known balance is
+// at or below quotaLowCreditThreshold it is parked for quotaBlockTTL, and only
+// evidence of a refill (or the TTL) brings it back. Otherwise the refusal may be
+// about this request's size rather than the account, so it only cools down for
+// the ordinary failover window. It reports whether the account was parked.
+func (p *AccountPool) BlockQuota(name string, refusal QuotaRefusal) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry := p.byName[name]
+	if entry == nil {
+		return false
+	}
+	now := p.now()
+	entry.lastError = refusal.String()
+	if entry.quotaBlockedAt(now) {
+		return true
+	}
+	if entry.creditsKnown && entry.credits <= quotaLowCreditThreshold {
+		entry.quotaBlockedUntil = now.Add(quotaBlockTTL)
+		entry.blockedCredits = entry.credits
+		entry.blockReason = "insufficient credits"
+		return true
+	}
+	entry.cooldownUntil = now.Add(failoverCooldown)
+	entry.reason = "insufficient credits"
+	return false
+}
+
 // Snapshot copies the current state for the stats endpoint.
 func (p *AccountPool) Snapshot() []AccountStat {
 	p.mu.Lock()
@@ -633,11 +857,20 @@ func (p *AccountPool) Snapshot() []AccountStat {
 	}
 	stats := make([]AccountStat, 0, len(p.accounts))
 	for _, entry := range p.accounts {
+		reason := entry.reason
+		if entry.quotaBlockedAt(now) && entry.blockReason != "" {
+			reason = entry.blockReason
+		}
+		var credits *float64
+		if entry.creditsKnown {
+			value := entry.credits
+			credits = &value
+		}
 		stats = append(stats, AccountStat{
 			Name:        entry.name,
 			Home:        entry.home,
 			Available:   entry.usable(now),
-			Reason:      entry.reason,
+			Reason:      reason,
 			InFlight:    entry.inFlight,
 			Enabled:     entry.enabled,
 			MaxInFlight: entry.maxInFlight,
@@ -645,6 +878,7 @@ func (p *AccountPool) Snapshot() []AccountStat {
 			Sessions:    sessions[entry.name],
 			FiveHour:    entry.fiveHour,
 			Weekly:      entry.weekly,
+			Credits:     credits,
 			RefreshedAt: entry.refreshedAt,
 			LastError:   entry.lastError,
 		})

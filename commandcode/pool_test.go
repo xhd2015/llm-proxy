@@ -3,6 +3,7 @@ package commandcode
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,25 +12,80 @@ import (
 )
 
 // fakeFetcher returns a snapshot per home, or an error when the home is listed
-// in failures.
+// in failures. Every field is mutex-guarded: a refusal-triggered refresh runs on
+// its own goroutine while the test reads the counters.
 type fakeFetcher struct {
 	mu        sync.Mutex
 	snapshots map[string]*CreditSnapshot
 	failures  map[string]error
 	calls     int
+	callsFor  map[string]int
 }
 
 func (f *fakeFetcher) Fetch(_ context.Context, home string) (*CreditSnapshot, error) {
 	f.mu.Lock()
 	f.calls++
+	if f.callsFor == nil {
+		f.callsFor = map[string]int{}
+	}
+	f.callsFor[home]++
+	snapshot, hasSnapshot := f.snapshots[home]
+	err := f.failures[home]
 	f.mu.Unlock()
-	if err := f.failures[home]; err != nil {
+	if err != nil {
 		return nil, err
 	}
-	if snapshot, ok := f.snapshots[home]; ok {
+	if hasSnapshot {
 		return snapshot, nil
 	}
 	return &CreditSnapshot{}, nil
+}
+
+// setSnapshot replaces one home's answer for the next fetch.
+func (f *fakeFetcher) setSnapshot(home string, snapshot *CreditSnapshot) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.snapshots == nil {
+		f.snapshots = map[string]*CreditSnapshot{}
+	}
+	f.snapshots[home] = snapshot
+}
+
+// setFailure makes the next fetch for one home fail.
+func (f *fakeFetcher) setFailure(home string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failures == nil {
+		f.failures = map[string]error{}
+	}
+	f.failures[home] = err
+}
+
+// clearFailure restores a healthy answer for one home.
+func (f *fakeFetcher) clearFailure(home string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.failures, home)
+}
+
+// callsForHome reports how many times one home was polled.
+func (f *fakeFetcher) callsForHome(home string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.callsFor[home]
+}
+
+// waitFor polls a condition until it holds, for state a background refresh owns.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
 }
 
 func testAccounts() []AccountConfig {
@@ -42,14 +98,20 @@ func testAccounts() []AccountConfig {
 
 func newTestPool(t *testing.T, fetcher *fakeFetcher, now func() time.Time) *AccountPool {
 	t.Helper()
+	return newTestPoolWithSettings(t, fetcher, now, testAccounts(), PoolSettings{})
+}
+
+func newTestPoolWithSettings(t *testing.T, fetcher *fakeFetcher, now func() time.Time, accounts []AccountConfig, settings PoolSettings) *AccountPool {
+	t.Helper()
 	if now == nil {
 		now = time.Now
 	}
-	pool, err := NewAccountPool(testAccounts(), PoolOptions{
+	pool, err := NewAccountPool(accounts, PoolOptions{
 		BaseURL:        "http://127.0.0.1:1",
 		DisableRefresh: true,
 		Fetch:          fetcher.Fetch,
 		Now:            now,
+		Settings:       settings,
 	})
 	if err != nil {
 		t.Fatalf("NewAccountPool: %v", err)
@@ -387,4 +449,222 @@ func TestPoolConfigureTogglesLoadBalance(t *testing.T) {
 	if name, _ := pool.RouteName("", nil); name != "b" {
 		t.Fatalf("unbalanced route = %q, want b", name)
 	}
+}
+
+// statOf returns one account's row from the pool's public view.
+func statOf(pool *AccountPool, name string) AccountStat {
+	for _, stat := range pool.Snapshot() {
+		if stat.Name == name {
+			return stat
+		}
+	}
+	return AccountStat{}
+}
+
+// accountCandidate reports whether one account alone could take a request,
+// isolating it from its peers' quotas and in-flight counts.
+func accountCandidate(pool *AccountPool, name string) bool {
+	exclude := map[string]bool{}
+	for _, other := range pool.Names() {
+		if other != name {
+			exclude[other] = true
+		}
+	}
+	return pool.HasCandidate(name, exclude)
+}
+
+func refusal() QuotaRefusal {
+	return QuotaRefusal{
+		Status:  400,
+		Code:    "BAD_REQUEST",
+		Message: "You have insufficient credits to make this request.",
+	}
+}
+
+func TestPoolQuotaBlockParksLowBalanceUntilTTL(t *testing.T) {
+	start := time.Date(2026, 11, 24, 21, 0, 0, 0, time.UTC)
+	clock := start
+	fetcher := &fakeFetcher{snapshots: map[string]*CreditSnapshot{
+		"/h/a": {Credits: 0.069, CreditsKnown: true},
+		"/h/b": {Credits: 20, CreditsKnown: true},
+		"/h/c": {Credits: 20, CreditsKnown: true},
+	}}
+	pool := newTestPool(t, fetcher, func() time.Time { return clock })
+	pool.Refresh(context.Background())
+
+	if !accountCandidate(pool, "a") {
+		t.Fatal("a should route before the refusal")
+	}
+	if !pool.BlockQuota("a", refusal()) {
+		t.Fatal("a low balance should park the account")
+	}
+	if !pool.quotaBlocked("a") {
+		t.Fatal("low balance was not parked")
+	}
+	if accountCandidate(pool, "a") {
+		t.Fatal("a parked account stayed routable")
+	}
+	if pool.OutOfQuota() {
+		t.Fatal("a pool with healthy spare accounts is not out of quota")
+	}
+
+	stat := statOf(pool, "a")
+	if stat.Available || stat.Reason != "insufficient credits" {
+		t.Fatalf("stat = %+v", stat)
+	}
+	if stat.Credits == nil || *stat.Credits != 0.069 {
+		t.Fatalf("credits = %v", stat.Credits)
+	}
+	if !strings.Contains(stat.LastError, "insufficient credits") {
+		t.Fatalf("lastError = %q", stat.LastError)
+	}
+
+	clock = start.Add(quotaBlockTTL - time.Second)
+	if !pool.quotaBlocked("a") {
+		t.Fatal("park ended before its TTL")
+	}
+	// The TTL releases the account even when no refresh ever succeeds again.
+	clock = start.Add(quotaBlockTTL)
+	if pool.quotaBlocked("a") || !accountCandidate(pool, "a") {
+		t.Fatal("park outlived its TTL")
+	}
+}
+
+func TestPoolQuotaBlockOnlyParksKnownLowBalance(t *testing.T) {
+	start := time.Date(2026, 11, 24, 21, 0, 0, 0, time.UTC)
+	clock := start
+	fetcher := &fakeFetcher{snapshots: map[string]*CreditSnapshot{
+		"/h/a": {Credits: 20, CreditsKnown: true},
+		"/h/c": {Credits: 0, CreditsKnown: true},
+	}}
+	pool := newTestPool(t, fetcher, func() time.Time { return clock })
+	pool.Refresh(context.Background())
+
+	// Unknown balance: one oversized request must not park the account.
+	if pool.BlockQuota("b", refusal()) {
+		t.Fatal("an unknown balance must not park the account")
+	}
+	if pool.quotaBlocked("b") {
+		t.Fatal("unknown balance was parked")
+	}
+	if accountCandidate(pool, "b") {
+		t.Fatal("a refusal should still cool the account down")
+	}
+	clock = start.Add(failoverCooldown)
+	if !accountCandidate(pool, "b") {
+		t.Fatal("cooldown outlived failoverCooldown")
+	}
+
+	// Healthy balance: same treatment.
+	if pool.BlockQuota("a", refusal()) {
+		t.Fatal("a healthy balance must not park the account")
+	}
+	if pool.quotaBlocked("a") {
+		t.Fatal("healthy balance was parked")
+	}
+
+	// A known zero balance is parked.
+	if !pool.BlockQuota("c", refusal()) || !pool.quotaBlocked("c") {
+		t.Fatal("a zero balance should park the account")
+	}
+}
+
+func TestPoolQuotaBlockReleasesOnCreditGrowth(t *testing.T) {
+	start := time.Date(2026, 11, 24, 21, 0, 0, 0, time.UTC)
+	clock := start
+	fetcher := &fakeFetcher{snapshots: map[string]*CreditSnapshot{
+		"/h/a": {Credits: 0.069, CreditsKnown: true},
+	}}
+	pool := newTestPool(t, fetcher, func() time.Time { return clock })
+	pool.Refresh(context.Background())
+	if !pool.BlockQuota("a", refusal()) {
+		t.Fatal("a low balance should park the account")
+	}
+
+	// Same balance on the refusal-triggered refresh keeps the park, and the
+	// upstream text survives.
+	pool.Refresh(context.Background())
+	if !pool.quotaBlocked("a") {
+		t.Fatal("an unchanged balance released the park")
+	}
+	if last := statOf(pool, "a").LastError; !strings.Contains(last, "insufficient credits") {
+		t.Fatalf("parked account lost its refusal text: %q", last)
+	}
+
+	// A failed poll is not evidence about the balance either.
+	fetcher.setFailure("/h/a", fmt.Errorf("credits endpoint down"))
+	pool.Refresh(context.Background())
+	if !pool.quotaBlocked("a") {
+		t.Fatal("a failed refresh released the park")
+	}
+	if last := statOf(pool, "a").LastError; !strings.Contains(last, "insufficient credits") {
+		t.Fatalf("a failed refresh replaced the refusal text: %q", last)
+	}
+
+	fetcher.clearFailure("/h/a")
+	fetcher.setSnapshot("/h/a", &CreditSnapshot{Credits: 5, CreditsKnown: true})
+	pool.Refresh(context.Background())
+	if pool.quotaBlocked("a") {
+		t.Fatal("a refilled balance did not release the park")
+	}
+	if !accountCandidate(pool, "a") {
+		t.Fatal("a refilled account stayed unroutable")
+	}
+	if last := statOf(pool, "a").LastError; last != "" {
+		t.Fatalf("lastError survived the release: %q", last)
+	}
+}
+
+func TestPoolOutOfQuotaFollowsRoutableAccounts(t *testing.T) {
+	fetcher := &fakeFetcher{snapshots: map[string]*CreditSnapshot{
+		"/h/a": {Credits: 0.069, CreditsKnown: true},
+		"/h/b": {Credits: 20, CreditsKnown: true},
+		"/h/c": {Credits: 20, CreditsKnown: true},
+	}}
+	pool := newTestPool(t, fetcher, nil)
+	pool.Refresh(context.Background())
+
+	if pool.OutOfQuota() {
+		t.Fatal("nothing is parked yet")
+	}
+	pool.BlockQuota("a", refusal())
+	if pool.OutOfQuota() {
+		t.Fatal("healthy accounts keep the pool out of the quota verdict")
+	}
+
+	// Load balancing off: only the selected account is routable, so a parked
+	// selected account is the whole pool even while b/c stay healthy.
+	offFetcher := &fakeFetcher{snapshots: map[string]*CreditSnapshot{
+		"/h/a": {Credits: 0.069, CreditsKnown: true},
+		"/h/b": {Credits: 20, CreditsKnown: true},
+		"/h/c": {Credits: 20, CreditsKnown: true},
+	}}
+	off := newTestPoolWithSettings(t, offFetcher, nil, testAccounts(), PoolSettings{LoadBalance: false, Selected: "a"})
+	off.Refresh(context.Background())
+	if off.OutOfQuota() {
+		t.Fatal("nothing is parked yet")
+	}
+	off.BlockQuota("a", refusal())
+	if !off.OutOfQuota() {
+		t.Fatal("the parked selected account is the whole routable set when load balancing is off")
+	}
+}
+
+func TestPoolRefreshSurvivesConcurrentConfigure(t *testing.T) {
+	fetcher := &fakeFetcher{snapshots: map[string]*CreditSnapshot{
+		"/h/a": {Credits: 20, CreditsKnown: true},
+	}}
+	pool := newTestPool(t, fetcher, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			pool.Configure(testAccounts(), PoolSettings{LoadBalance: true})
+			pool.Configure(testAccounts()[:2], PoolSettings{LoadBalance: true})
+		}
+	}()
+	for range 20 {
+		pool.Refresh(context.Background())
+	}
+	<-done
 }

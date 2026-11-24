@@ -1,6 +1,7 @@
 package commandcode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -294,12 +295,16 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	defer release()
 	if err != nil {
 		h.logf("Error: %v", err)
-		if errors.Is(err, errNoAccount) {
+		switch {
+		case errors.Is(err, errQuotaExhausted):
+			writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error",
+				"every commandcode account is out of credits; top up or wait for the quota reset")
+		case errors.Is(err, errNoAccount):
 			writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error",
 				"no commandcode account has capacity right now (quota exhausted or concurrency limit reached); retry shortly")
-			return
+		default:
+			writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
 		}
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -384,8 +389,14 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// errNoAccount reports that every configured credential is out of capacity.
+// errNoAccount reports that no credential can take the request right now.
 var errNoAccount = errors.New("no commandcode account has capacity")
+
+// errQuotaExhausted reports that every routable credential is parked for
+// insufficient credits. The proxy answers it with a fixed message, so the client
+// sees the same reason for the request that parked the last account and for the
+// ones that arrive while it stays parked.
+var errQuotaExhausted = errors.New("every commandcode account is out of credits")
 
 // failoverCooldown keeps a rejected account out of rotation long enough for a
 // quota window to move, without waiting for the next hourly refresh.
@@ -415,7 +426,11 @@ func (h *handler) bindSession(alphaReq *alphaRequest) *Session {
 
 // send routes one request to an account and returns the response plus the
 // cleanup that ends its in-flight accounting. A quota or entitlement refusal
-// moves the session to another account once; a second failure is reported.
+// moves the request to the next account; a request-level refusal is passed
+// straight back, because every other account would answer the same.
+//
+// It never returns a nil response with a nil error: the last branch is always an
+// error the caller can map onto an Anthropic envelope.
 func (h *handler) send(ctx context.Context, alphaReq *alphaRequest, session *Session) (*http.Response, func(), error) {
 	if h.pool == nil {
 		resp, err := h.client.Generate(ctx, alphaReq)
@@ -426,14 +441,23 @@ func (h *handler) send(ctx context.Context, alphaReq *alphaRequest, session *Ses
 		preferred = h.registry.AccountOf(session.ID)
 	}
 	excluded := map[string]bool{}
-	attempts := 2
+	attempts := h.pool.Len()
 	if !h.pool.LoadBalance() {
 		// Load balancing off means one chosen account; there is nowhere to fail
 		// over to.
 		attempts = 1
 	}
-	var lastErr error
+	noop := func() {}
+	var (
+		lastErr     error
+		lastFailure *upstreamFailure
+	)
 	for attempt := 0; attempt < attempts; attempt++ {
+		if !h.pool.HasCandidate(preferred, excluded) && h.pool.OutOfQuota() {
+			// Every routable account is parked for quota. Waiting for a slot
+			// would only delay an answer that cannot change.
+			break
+		}
 		entry := h.pool.AcquireSlot(ctx, preferred, excluded)
 		if entry == nil {
 			break
@@ -444,7 +468,7 @@ func (h *handler) send(ctx context.Context, alphaReq *alphaRequest, session *Ses
 			alphaReq.ThreadID = session.ID
 		}
 		resp, err := entry.Client().Generate(ctx, alphaReq)
-		if err == nil && !needsFailover(resp.StatusCode) {
+		if err == nil && resp.StatusCode == http.StatusOK {
 			h.logf("Route: session=%s account=%s attempt=%d", shortID(sessionID(session)), entry.name, attempt+1)
 			account := entry.name
 			released := false
@@ -469,29 +493,108 @@ func (h *handler) send(ctx context.Context, alphaReq *alphaRequest, session *Ses
 		excluded[entry.name] = true
 		if err != nil {
 			lastErr = err
-		} else {
+			continue
+		}
+
+		// The body is read here for every non-OK answer: the quota refusal is
+		// only recognisable from it, and nothing else may hold the body open.
+		body := readLimited(resp, 1<<16)
+		if refusal, ok := parseQuotaRefusal(resp.StatusCode, body); ok {
+			parked := h.pool.BlockQuota(entry.name, refusal)
+			h.triggerQuotaRefresh(entry.name)
+			h.logf("Quota: session=%s account=%s %s (parked=%v)",
+				shortID(sessionID(session)), entry.name, refusal.Message, parked)
+		} else if needsFailover(resp.StatusCode) {
 			reason := fmt.Sprintf("upstream %d", resp.StatusCode)
 			h.pool.Cooldown(entry.name, reason, failoverCooldown)
 			h.logf("Failover: session=%s account=%s %s", shortID(sessionID(session)), entry.name, reason)
+		} else {
+			// Request-level refusal: no other account would answer differently.
+			return failureResponse(upstreamFailure{Status: resp.StatusCode, Body: body}), noop, nil
 		}
+		lastFailure = &upstreamFailure{Status: resp.StatusCode, Body: body}
+	}
+	return h.finishSend(lastFailure, lastErr)
+}
 
-		// One retry, and only when another account can take the request.
-		if attempt >= 1 || !h.pool.HasCandidate(preferred, excluded) {
-			if err != nil {
-				return nil, func() {}, err
-			}
-			return resp, func() {}, nil
-		}
-		if resp != nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
-			_ = resp.Body.Close()
-			resp = nil
-		}
+// finishSend picks the answer once no routable attempt is left: parked quota
+// wins (stable message), then the last upstream refusal, then the transport
+// error, then the generic capacity error.
+func (h *handler) finishSend(lastFailure *upstreamFailure, lastErr error) (*http.Response, func(), error) {
+	noop := func() {}
+	if h.pool.OutOfQuota() {
+		return nil, noop, errQuotaExhausted
+	}
+	if lastFailure != nil {
+		return failureResponse(*lastFailure), noop, nil
 	}
 	if lastErr != nil {
-		return nil, func() {}, lastErr
+		return nil, noop, lastErr
 	}
-	return nil, func() {}, errNoAccount
+	return nil, noop, errNoAccount
+}
+
+// upstreamFailure is a non-OK upstream answer kept as bytes, so the retry loop
+// never holds a response body open while it decides.
+type upstreamFailure struct {
+	Status int
+	Body   []byte
+}
+
+// failureResponse rebuilds an upstream refusal for the caller.
+func failureResponse(failure upstreamFailure) *http.Response {
+	return &http.Response{
+		Status:        fmt.Sprintf("%d %s", failure.Status, http.StatusText(failure.Status)),
+		StatusCode:    failure.Status,
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
+		Body:          io.NopCloser(bytes.NewReader(failure.Body)),
+		ContentLength: int64(len(failure.Body)),
+	}
+}
+
+// readLimited reads a bounded error body and closes the response, so discarded
+// attempts cannot leak connections.
+func readLimited(resp *http.Response, limit int64) []byte {
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	return body
+}
+
+// parseQuotaRefusal recognises Command Code's "this credential has no credits"
+// answer. It arrives as HTTP 400 with code BAD_REQUEST, so the message is the
+// only reliable discriminator; a plain 400 keeps flowing through untouched.
+func parseQuotaRefusal(status int, body []byte) (QuotaRefusal, bool) {
+	if status != http.StatusBadRequest && status != http.StatusPaymentRequired {
+		return QuotaRefusal{}, false
+	}
+	var parsed alphaError
+	_ = json.Unmarshal(body, &parsed)
+	refusal := QuotaRefusal{Status: status, Code: parsed.Error.Code, Message: strings.TrimSpace(parsed.Error.Message)}
+	switch {
+	case refusal.Code == "INSUFFICIENT_CREDITS",
+		refusal.Code == "QUOTA_EXCEEDED",
+		refusal.Code == "USAGE_EXCEEDED",
+		strings.Contains(strings.ToLower(refusal.Message), "insufficient credit"):
+		if refusal.Message == "" {
+			refusal.Message = strings.TrimSpace(string(body))
+		}
+		return refusal, true
+	default:
+		return QuotaRefusal{}, false
+	}
+}
+
+// triggerQuotaRefresh re-reads one account's quota after a refusal. It runs on a
+// context of its own: the client may disconnect, and the pool still needs the
+// fresh numbers. It deliberately bypasses DisableRefresh, which only stops the
+// periodic poller.
+func (h *handler) triggerQuotaRefresh(name string) {
+	pool := h.pool
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		pool.RefreshAccount(ctx, name)
+	}()
 }
 
 // needsFailover reports statuses that mean "this account cannot serve right

@@ -49,8 +49,10 @@ type accountView struct {
 	Sessions    int     `json:"sessions"`
 	FiveHour    windowV `json:"fiveHour"`
 	Weekly      windowV `json:"weekly"`
-	RefreshedAt string  `json:"refreshedAt,omitempty"`
-	LastError   string  `json:"lastError,omitempty"`
+	// Credits is null until a refresh reports a balance.
+	Credits     *float64 `json:"credits"`
+	RefreshedAt string   `json:"refreshedAt,omitempty"`
+	LastError   string   `json:"lastError,omitempty"`
 }
 
 type windowV struct {
@@ -114,6 +116,7 @@ func (h *configHandler) commandCodeView() commandCodeConfigView {
 					Sessions:    stat.Sessions,
 					FiveHour:    windowViewOf(stat.FiveHour),
 					Weekly:      windowViewOf(stat.Weekly),
+					Credits:     stat.Credits,
 					RefreshedAt: formatAdminTime(stat.RefreshedAt),
 					LastError:   stat.LastError,
 				})
