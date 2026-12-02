@@ -281,7 +281,11 @@ func (h *configHandler) reloadFrom(next proxyConfig, seeded []effectiveRoute) (i
 	// Settings live on the pool, not the route table: apply them here so a
 	// reload is enough for a config change to take effect.
 	reconcileCommandCodePools(next)
+	reconcileQuotaPools(next)
 	h.applyRoutes(next, routes, handlers, status)
+	h.mu.Lock()
+	h.quotaPools = quotaPoolsFor(next)
+	h.mu.Unlock()
 	return len(routes), nil
 }
 

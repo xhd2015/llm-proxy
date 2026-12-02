@@ -47,6 +47,7 @@ type proxyOptions struct {
 	providerName                string
 	sessionHeader               string
 	sessionHeaderSources        []string
+	quota                       *quotaRuntime
 }
 
 // defaultSessionHeaderSources are copied onto sessionHeader when the client
@@ -88,7 +89,7 @@ func newProxyWithOptions(target *url.URL, modelMap map[string]string, verbose bo
 		applySessionHeader(req.Header, opts.sessionHeader, opts.sessionHeaderSources)
 	}
 
-	proxy.Transport = &loggingTransport{
+	base := &loggingTransport{
 		modelMap:                modelMap,
 		filterTextSnapshot:      opts.filterTextSnapshot,
 		normalizeAnthropicUsage: opts.normalizeAnthropicUsage,
@@ -101,6 +102,11 @@ func newProxyWithOptions(target *url.URL, modelMap map[string]string, verbose bo
 		authorizationFile:       opts.authorizationFile,
 		modelCapabilities:       opts.modelCapabilities,
 		verbose:                 verbose,
+	}
+	if opts.quota != nil {
+		proxy.Transport = quotaTransport(base, opts.quota)
+	} else {
+		proxy.Transport = base
 	}
 	proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, err error) {
 		log.Printf("http: proxy error: %v", err)

@@ -258,7 +258,7 @@ func probeHTTPProxyProvider(ctx context.Context, doc proxyConfig, name, protocol
 	selected := provider
 	applySelectedCredential(&selected)
 	credential := configCredential{BaseURL: selected.BaseURL, Token: selected.Token, TokenFile: selected.TokenFile, DummyToken: selected.DummyToken}
-	if err := errors.Join(validateProviderCredential("http-proxy", credential, "target provider")...); err != nil {
+	if err := errors.Join(validateProviderCredential(provider, credential, "target provider")...); err != nil {
 		return httpProxyProbe{}, fmt.Errorf("%w: %v", errHTTPProxyProviderConfig, err)
 	}
 	endpoint, err := httpProxyModelURL(provider)

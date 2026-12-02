@@ -56,6 +56,7 @@ type accountView struct {
 }
 
 type windowV struct {
+	Label    string  `json:"label,omitempty"`
 	Used     float64 `json:"used"`
 	Cap      float64 `json:"cap"`
 	ResetAt  string  `json:"resetAt,omitempty"`
@@ -114,8 +115,8 @@ func (h *configHandler) commandCodeView() commandCodeConfigView {
 					Reason:      stat.Reason,
 					InFlight:    stat.InFlight,
 					Sessions:    stat.Sessions,
-					FiveHour:    windowViewOf(stat.FiveHour),
-					Weekly:      windowViewOf(stat.Weekly),
+					FiveHour:    windowViewOf("5h", stat.FiveHour),
+					Weekly:      windowViewOf("weekly", stat.Weekly),
 					Credits:     stat.Credits,
 					RefreshedAt: formatAdminTime(stat.RefreshedAt),
 					LastError:   stat.LastError,
@@ -127,8 +128,8 @@ func (h *configHandler) commandCodeView() commandCodeConfigView {
 	return view
 }
 
-func windowViewOf(window commandcode.WindowUsage) windowV {
-	return windowV{Used: window.Used, Cap: window.Cap, ResetAt: formatAdminTime(window.ResetAt), Exceeded: window.Exceeded}
+func windowViewOf(label string, window commandcode.WindowUsage) windowV {
+	return windowV{Label: label, Used: window.Used, Cap: window.Cap, ResetAt: formatAdminTime(window.ResetAt), Exceeded: window.Exceeded}
 }
 
 func formatAdminTime(value time.Time) string {

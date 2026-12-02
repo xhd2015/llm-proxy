@@ -14,6 +14,7 @@ import (
 	"time"
 
 	logutil "github.com/xhd2015/llm-proxy/log"
+	llmquota "github.com/xhd2015/llm-proxy/quota"
 )
 
 // Options configures the Command Code proxy.
@@ -499,15 +500,12 @@ func (h *handler) send(ctx context.Context, alphaReq *alphaRequest, session *Ses
 		// The body is read here for every non-OK answer: the quota refusal is
 		// only recognisable from it, and nothing else may hold the body open.
 		body := readLimited(resp, 1<<16)
-		if refusal, ok := parseQuotaRefusal(resp.StatusCode, body); ok {
-			parked := h.pool.BlockQuota(entry.name, refusal)
+		refusal := h.pool.ClassifyRefusal(entry.name, resp.StatusCode, body)
+		if refusal.Kind != llmquota.RefusalRequest {
+			parked := h.pool.BlockRefusal(entry.name, refusal)
 			h.triggerQuotaRefresh(entry.name)
-			h.logf("Quota: session=%s account=%s %s (parked=%v)",
-				shortID(sessionID(session)), entry.name, refusal.Message, parked)
-		} else if needsFailover(resp.StatusCode) {
-			reason := fmt.Sprintf("upstream %d", resp.StatusCode)
-			h.pool.Cooldown(entry.name, reason, failoverCooldown)
-			h.logf("Failover: session=%s account=%s %s", shortID(sessionID(session)), entry.name, reason)
+			h.logf("Quota: session=%s account=%s %s (kind=%s parked=%v)",
+				shortID(sessionID(session)), entry.name, refusal.Message, refusal.Kind, parked)
 		} else {
 			// Request-level refusal: no other account would answer differently.
 			return failureResponse(upstreamFailure{Status: resp.StatusCode, Body: body}), noop, nil
@@ -558,30 +556,6 @@ func readLimited(resp *http.Response, limit int64) []byte {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 	return body
-}
-
-// parseQuotaRefusal recognises Command Code's "this credential has no credits"
-// answer. It arrives as HTTP 400 with code BAD_REQUEST, so the message is the
-// only reliable discriminator; a plain 400 keeps flowing through untouched.
-func parseQuotaRefusal(status int, body []byte) (QuotaRefusal, bool) {
-	if status != http.StatusBadRequest && status != http.StatusPaymentRequired {
-		return QuotaRefusal{}, false
-	}
-	var parsed alphaError
-	_ = json.Unmarshal(body, &parsed)
-	refusal := QuotaRefusal{Status: status, Code: parsed.Error.Code, Message: strings.TrimSpace(parsed.Error.Message)}
-	switch {
-	case refusal.Code == "INSUFFICIENT_CREDITS",
-		refusal.Code == "QUOTA_EXCEEDED",
-		refusal.Code == "USAGE_EXCEEDED",
-		strings.Contains(strings.ToLower(refusal.Message), "insufficient credit"):
-		if refusal.Message == "" {
-			refusal.Message = strings.TrimSpace(string(body))
-		}
-		return refusal, true
-	default:
-		return QuotaRefusal{}, false
-	}
 }
 
 // triggerQuotaRefresh re-reads one account's quota after a refusal. It runs on a

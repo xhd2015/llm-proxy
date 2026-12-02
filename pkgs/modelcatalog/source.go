@@ -53,6 +53,17 @@ type Provider struct {
 	TokenFile            string       `json:"tokenFile,omitempty"`
 	DummyToken           string       `json:"dummyToken,omitempty"`
 	Credentials          []Credential `json:"credentials,omitempty"`
+	// Quota opts an http-proxy provider into the quota pool. The source names
+	// the allowance reader (for example "opencode-go"); without it the provider
+	// keeps the legacy single-credential behavior.
+	Quota *Quota `json:"quota,omitempty"`
+}
+
+// Quota opts one provider into quota-backed routing.
+type Quota struct {
+	Source     string `json:"source"`
+	SessionTTL string `json:"sessionTtl,omitempty"`
+	LiveWindow string `json:"liveWindow,omitempty"`
 }
 
 // SelectedCredentialIndex preserves the config UI's first-selected, else first policy.

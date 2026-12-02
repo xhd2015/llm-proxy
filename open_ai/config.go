@@ -22,6 +22,7 @@ import (
 	"github.com/xhd2015/llm-proxy/pkgs/anthropic2openai"
 	"github.com/xhd2015/llm-proxy/pkgs/anthropicthinking"
 	"github.com/xhd2015/llm-proxy/pkgs/modelcatalog"
+	"github.com/xhd2015/llm-proxy/quota"
 )
 
 type proxyConfig struct {
@@ -195,12 +196,43 @@ func validateProxyConfig(config proxyConfig) ([]effectiveRoute, error) {
 		if err := validateProviderListingProtocol(provider, where); err != nil {
 			failures = append(failures, err)
 		}
-		if provider.LoadBalance != nil && provider.Kind != "commandcode" {
-			failures = append(failures, fmt.Errorf("%s: loadBalance is only supported by commandcode providers", where))
+		quotaSource := providerQuotaSource(provider)
+		if provider.Quota != nil {
+			if provider.Kind != "http-proxy" {
+				failures = append(failures, fmt.Errorf("%s: quota is only supported by http-proxy providers", where))
+			}
+			if quotaSource == "" {
+				failures = append(failures, fmt.Errorf("%s: quota.source is required", where))
+			} else if quotaSource != "opencode-go" && quotaSource != "commandcode" {
+				failures = append(failures, fmt.Errorf("%s: unsupported quota source %q", where, quotaSource))
+			}
+			if provider.Quota.SessionTTL != "" {
+				if interval, err := time.ParseDuration(provider.Quota.SessionTTL); err != nil || interval <= 0 {
+					failures = append(failures, fmt.Errorf("%s: quota.sessionTtl must be a positive duration", where))
+				}
+			}
+			if provider.Quota.LiveWindow != "" {
+				if interval, err := time.ParseDuration(provider.Quota.LiveWindow); err != nil || interval <= 0 {
+					failures = append(failures, fmt.Errorf("%s: quota.liveWindow must be a positive duration", where))
+				}
+			}
+			if provider.Kind == "http-proxy" && quotaSource == "commandcode" {
+				failures = append(failures, fmt.Errorf("%s: http-proxy cannot use quota.source %q", where, quotaSource))
+			}
+			if quotaSource == "opencode-go" {
+				for j, cred := range provider.Credentials {
+					if strings.TrimSpace(cred.TokenFile) == "" {
+						failures = append(failures, fmt.Errorf("%s.credentials[%d]: opencode-go requires tokenFile", where, j))
+					}
+				}
+			}
+		}
+		if provider.LoadBalance != nil && !providerIsQuotaBacked(provider) {
+			failures = append(failures, fmt.Errorf("%s: loadBalance is only supported by quota-backed providers", where))
 		}
 		if provider.RefreshInterval != "" {
-			if provider.Kind != "commandcode" {
-				failures = append(failures, fmt.Errorf("%s: refreshInterval is only supported by commandcode providers", where))
+			if !providerIsQuotaBacked(provider) {
+				failures = append(failures, fmt.Errorf("%s: refreshInterval is only supported by quota-backed providers", where))
 			} else if interval, err := time.ParseDuration(provider.RefreshInterval); err != nil || interval <= 0 {
 				failures = append(failures, fmt.Errorf("%s: refreshInterval must be a positive duration", where))
 			}
@@ -213,7 +245,7 @@ func validateProxyConfig(config proxyConfig) ([]effectiveRoute, error) {
 				failures = append(failures, fmt.Errorf("%s: set credentials or legacy %s, not both", where, strings.Join(legacy, ", ")))
 			}
 			for j, cred := range provider.Credentials {
-				failures = append(failures, validateProviderCredential(provider.Kind, cred, fmt.Sprintf("%s.credentials[%d]", where, j))...)
+				failures = append(failures, validateProviderCredential(provider, cred, fmt.Sprintf("%s.credentials[%d]", where, j))...)
 			}
 			applySelectedCredential(&provider)
 		}
@@ -667,6 +699,8 @@ type configHandler struct {
 
 	// commandCodePools backs GET /v1/accounts; one shared pool per provider.
 	commandCodePools []*commandcode.AccountPool
+	// quotaPools backs the OpenCode Go accounts in GET /v1/accounts.
+	quotaPools []*quota.Pool
 }
 
 type effectiveHandlerRoute struct {
@@ -700,6 +734,8 @@ func newConfigHandler(config proxyConfig, routes []effectiveRoute, logger *logut
 		}
 	}
 	reconcileCommandCodePools(config)
+	reconcileQuotaPools(config)
+	h.quotaPools = quotaPoolsFor(config)
 	return h, nil
 }
 
@@ -771,21 +807,40 @@ func providerLegacyAuthFields(provider configProvider) []string {
 
 func applySelectedCredential(provider *configProvider) { provider.ApplySelected() }
 
+// providerQuotaSource returns the allowance reader a provider opts into.
+// Command Code is quota-backed by kind; an http-proxy provider opts in with
+// quota.source. An empty value means the legacy single-credential path.
+func providerQuotaSource(provider configProvider) string {
+	if provider.Kind == "commandcode" {
+		return "commandcode"
+	}
+	if provider.Quota != nil {
+		return strings.TrimSpace(provider.Quota.Source)
+	}
+	return ""
+}
+
+func providerIsQuotaBacked(provider configProvider) bool {
+	return providerQuotaSource(provider) != ""
+}
+
 // maxAccountInFlight bounds a per-credential concurrency cap. The UI cannot
 // enter more, and a hand-written 10000 is a typo, not an intent.
 const maxAccountInFlight = 64
 
-func validateProviderCredential(kind string, cred configCredential, where string) []error {
+func validateProviderCredential(provider configProvider, cred configCredential, where string) []error {
 	var failures []error
+	kind := provider.Kind
+	quotaBacked := providerIsQuotaBacked(provider)
 	if cred.MaxInFlight != nil {
-		if kind != "commandcode" {
-			failures = append(failures, fmt.Errorf("%s: maxInFlight is only supported by commandcode providers", where))
+		if !quotaBacked {
+			failures = append(failures, fmt.Errorf("%s: maxInFlight is only supported by quota-backed providers", where))
 		} else if *cred.MaxInFlight < 0 || *cred.MaxInFlight > maxAccountInFlight {
 			failures = append(failures, fmt.Errorf("%s: maxInFlight must be between 0 and %d", where, maxAccountInFlight))
 		}
 	}
-	if cred.Enabled != nil && kind != "commandcode" {
-		failures = append(failures, fmt.Errorf("%s: enabled is only supported by commandcode providers", where))
+	if cred.Enabled != nil && !quotaBacked {
+		failures = append(failures, fmt.Errorf("%s: enabled is only supported by quota-backed providers", where))
 	}
 	if cred.Home != "" && kind != "commandcode" && kind != "grok" {
 		failures = append(failures, fmt.Errorf("%s: home is only supported by commandcode and grok providers", where))
@@ -997,7 +1052,17 @@ func buildProviderProtocolHandler(route effectiveRoute, endpoint string, logger 
 		if err != nil {
 			return nil, err
 		}
-		return newProxyWithOptions(target, map[string]string{route.clientModelName: route.providerModelName}, false, proxyOptions{stripPathPrefix: "/v1", fullLogger: logger, staticAuthorization: httpProxyStaticToken(provider), authorizationFile: provider.TokenFile, providerName: provider.Name, sessionHeader: provider.SessionHeader, sessionHeaderSources: append([]string(nil), provider.SessionHeaderSources...)}), nil
+		if provider.Quota == nil {
+			// Legacy http-proxy: one selected credential, no pool, no body pre-read.
+			return newProxyWithOptions(target, map[string]string{route.clientModelName: route.providerModelName}, false, proxyOptions{stripPathPrefix: "/v1", fullLogger: logger, staticAuthorization: httpProxyStaticToken(provider), authorizationFile: provider.TokenFile, providerName: provider.Name, sessionHeader: provider.SessionHeader, sessionHeaderSources: append([]string(nil), provider.SessionHeaderSources...)}), nil
+		}
+		pool, err := quotaPoolFor(provider)
+		if err != nil {
+			return nil, err
+		}
+		runtime := quotaRuntimeFor(provider, pool)
+		proxy := newProxyWithOptions(target, map[string]string{route.clientModelName: route.providerModelName}, false, proxyOptions{stripPathPrefix: "/v1", fullLogger: logger, providerName: provider.Name, sessionHeader: quotaSessionHeader(provider), sessionHeaderSources: append([]string(nil), provider.SessionHeaderSources...), quota: runtime})
+		return quotaProxyHandler(proxy), nil
 	case "grok":
 		return grokapi.NewHandler(grokapi.HandlerOpts{Home: provider.Home, BaseURL: provider.BaseURL, Endpoint: endpoint, Logf: logger.Printf})
 	default:
@@ -1018,7 +1083,7 @@ func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/accounts" {
-		commandcode.ServeAccounts(w, r, h.commandCodePools, 0)
+		h.serveAccounts(w, r)
 		return
 	}
 	protocol := protocolForPath(r.URL.Path)
