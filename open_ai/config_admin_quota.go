@@ -150,6 +150,12 @@ func (h *configHandler) quotaView(only string) quotaConfigView {
 			quotaPoolMu.Lock()
 			pool := quotaPools[quotaPoolKey(provider)]
 			quotaPoolMu.Unlock()
+			if pool == nil {
+				built, err := quotaPoolFor(provider)
+				if err == nil {
+					pool = built
+				}
+			}
 			if pool != nil {
 				for _, stat := range pool.Snapshot() {
 					entry.Accounts = append(entry.Accounts, quotaAccountView{

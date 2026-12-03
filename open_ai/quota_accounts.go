@@ -7,7 +7,6 @@ import (
 
 	agentquota "github.com/xhd2015/agent-pro/agent/quota"
 	"github.com/xhd2015/llm-proxy/commandcode"
-	"github.com/xhd2015/llm-proxy/quota"
 )
 
 type accountsResponseV struct {
@@ -37,9 +36,7 @@ func (h *configHandler) serveAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := accountsResponseV{LiveSessionForSeconds: int((10 * time.Minute).Seconds())}
-	h.mu.RLock()
-	quotaPools := append([]*quota.Pool(nil), h.quotaPools...)
-	h.mu.RUnlock()
+	quotaPools := quotaPoolsFor(h.configSnapshot())
 	for _, pool := range h.commandCodePools {
 		for _, stat := range pool.Snapshot() {
 			response.Accounts = append(response.Accounts, accountV{

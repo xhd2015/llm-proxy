@@ -195,6 +195,15 @@ func quotaPoolsFor(config proxyConfig) []*quota.Pool {
 		quotaPoolMu.Lock()
 		pool := quotaPools[quotaPoolKey(provider)]
 		quotaPoolMu.Unlock()
+		if pool == nil {
+			// Dynamic model listing can add this provider's first route after
+			// startup, so the pool may not exist yet. Build it on demand for views.
+			built, err := quotaPoolFor(provider)
+			if err != nil {
+				continue
+			}
+			pool = built
+		}
 		if pool != nil && !seen[pool] {
 			seen[pool] = true
 			pools = append(pools, pool)
