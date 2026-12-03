@@ -176,14 +176,48 @@ func (h *configHandler) buildRouteTable(routes []effectiveRoute) (map[string]eff
 
 // applyRoutes swaps the live route table. In-flight requests keep the handler
 // they already looked up, so traffic is never interrupted.
-func (h *configHandler) applyRoutes(config proxyConfig, routes []effectiveRoute, built map[string]effectiveHandlerRoute, status map[string]providerListingStatus) {
+func (h *configHandler) applyRoutes(config proxyConfig, models, routes []effectiveRoute, stale map[string]staleRoute, built map[string]effectiveHandlerRoute, status map[string]providerListingStatus) {
 	h.mu.Lock()
 	h.config = config
 	h.routes = built
-	h.models = routes
+	h.models = models
 	h.status = status
+	h.staleRoutes = stale
+	owners := make(map[string]string, len(routes))
+	for _, route := range routes {
+		owners[route.clientModelName] = route.provider.Name
+	}
+	h.modelOwners = owners
 	h.generation++
 	h.mu.Unlock()
+}
+
+func providerRouteShape(provider configProvider) configProvider {
+	provider.LoadBalance = nil
+	provider.RefreshInterval = ""
+	provider.Home = ""
+	provider.AuthFile = ""
+	provider.Token = ""
+	provider.TokenFile = ""
+	provider.DummyToken = ""
+	provider.Credentials = nil
+	return provider
+}
+
+func providerRouteShapeEqual(left, right configProvider) bool {
+	return reflect.DeepEqual(providerRouteShape(left), providerRouteShape(right))
+}
+
+func providerRouteShapesEqual(left, right proxyConfig) bool {
+	if len(left.Providers) != len(right.Providers) {
+		return false
+	}
+	for index := range left.Providers {
+		if !providerRouteShapeEqual(left.Providers[index], right.Providers[index]) {
+			return false
+		}
+	}
+	return true
 }
 
 // reloadFrom swaps in a validated config, keeping live routes for providers
@@ -205,6 +239,26 @@ func (h *configHandler) reloadFrom(next proxyConfig, seeded []effectiveRoute) (i
 	}
 	h.mu.RUnlock()
 
+	// Account-only edits (enable, maxInFlight, loadBalance, selected, import)
+	// must not collapse a dynamic provider to its seed. Keep the model set and
+	// rebuild the handlers against the new account instead.
+	if providerRouteShapesEqual(oldConfig, next) && reflect.DeepEqual(oldConfig.Models, next.Models) {
+		models := rebindProviderRoutes(h.modelsSnapshot(), next)
+		stale := rebindStaleRoutes(h.staleRoutesSnapshot(), next)
+		routes := append(append([]effectiveRoute(nil), models...), staleRoutesOf(stale)...)
+		built, err := h.buildRouteTable(routes)
+		if err != nil {
+			return 0, err
+		}
+		reconcileCommandCodePools(next)
+		reconcileQuotaPools(next)
+		h.applyRoutes(next, models, routes, stale, built, h.listingStatusSnapshot())
+		h.mu.Lock()
+		h.quotaPools = quotaPoolsFor(next)
+		h.mu.Unlock()
+		return len(models), nil
+	}
+
 	oldProviders := providersByName(oldConfig)
 	liveByProvider := routesByProvider(liveRoutes)
 	seedByProvider := routesByProvider(seeded)
@@ -216,7 +270,7 @@ func (h *configHandler) reloadFrom(next proxyConfig, seeded []effectiveRoute) (i
 		previous, existedBefore := oldProviders[provider.Name]
 		live := liveByProvider[provider.Name]
 		seed := seedByProvider[provider.Name]
-		if !existedBefore || !reflect.DeepEqual(previous, provider) || len(live) == 0 {
+		if !existedBefore || !providerRouteShapeEqual(previous, provider) || len(live) == 0 {
 			byProvider[provider.Name] = seed
 			for _, route := range seed {
 				if entry, ok := built[route.clientModelName]; ok {
@@ -282,7 +336,7 @@ func (h *configHandler) reloadFrom(next proxyConfig, seeded []effectiveRoute) (i
 	// reload is enough for a config change to take effect.
 	reconcileCommandCodePools(next)
 	reconcileQuotaPools(next)
-	h.applyRoutes(next, routes, handlers, status)
+	h.applyRoutes(next, routes, routes, map[string]staleRoute{}, handlers, status)
 	h.mu.Lock()
 	h.quotaPools = quotaPoolsFor(next)
 	h.mu.Unlock()

@@ -395,6 +395,19 @@ func TestValidateProxyConfigRejectsUnknownModelListMode(t *testing.T) {
 	}
 }
 
+func TestValidateProxyConfigRejectsInvalidMissingTTL(t *testing.T) {
+	t.Parallel()
+	config := proxyConfig{
+		Listen:       "127.0.0.1:8890",
+		ModelListing: &configModelListing{Mode: "dynamic", MissingTTL: "soon"},
+		Providers:    []configProvider{{Name: "commandcode", Kind: "commandcode", Subscription: true}},
+	}
+	_, err := validateProxyConfig(config)
+	if err == nil || !strings.Contains(err.Error(), "missingTtl") {
+		t.Fatalf("error = %v, want missingTtl", err)
+	}
+}
+
 func TestRefreshDynamicRoutesWhitelistDropsUnlistedIDs(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "keep"}, {"id": "noise"}}})

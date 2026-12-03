@@ -32,7 +32,8 @@ The previous `catalog` object is renamed `modelListing`. It stays one nested obj
   "modelListing": {
     "mode": "dynamic",
     "refreshInterval": "1h",
-    "probeTimeout": "30s"
+    "probeTimeout": "30s",
+    "missingTtl": "1h"
   },
   "providers": [],
   "models": []
@@ -47,7 +48,7 @@ The previous `catalog` object is renamed `modelListing`. It stays one nested obj
 | omitted or `"static"` | empty / absent | Invalid: static mode still needs at least one model. |
 | `"dynamic"` | empty / absent / any | Probe providers. `models` is the seed until the first successful fetch, then the override list. May be `[]`. |
 
-`refreshInterval` and `probeTimeout` apply only when `mode` is `"dynamic"`. Defaults: `1h` and `30s`. `lint` still does not contact providers.
+`refreshInterval`, `probeTimeout`, and `missingTtl` apply only when `mode` is `"dynamic"`. Defaults: `1h`, `30s`, and `1h`. `lint` still does not contact providers.
 
 Unknown `mode` values fail `lint` and startup.
 
@@ -102,15 +103,19 @@ Startup when `modelListing.mode` is `"dynamic"`:
 1. Materialize routes from non-excluded `models` rows (the seed). Empty seed → empty table; still bind the listener.
 2. Probe providers in config order immediately (do not wait for `refreshInterval`). Apply the merged table after each probe, so a fast provider’s models become routable while a later provider is still being probed.
 3. A successful probe rebuilds that provider’s slice: listing ∪ overlays, minus `excluded`.
-4. A failed probe leaves that provider on the seed. Log a warning.
-5. Until the first pass finishes, an unknown model answers `503` with `Retry-After: 1` (warming). After it finishes, an unknown model is the usual `404`.
-6. Start the refresh timer (`refreshInterval`). The same isolated probe runs again; in-flight requests keep the route table they already looked up.
+4. A failed probe keeps that provider’s previous routes and logs the error. It never falls back to an empty seed for a provider that has no static models.
+5. A request that arrives before the first pass finishes joins that pass and retries the lookup when it completes. It does not launch a second full walk and does not get a bare 503/404 while the pass is still running.
+6. After the first pass, an unknown model that was owned by a provider triggers a single-flight refresh of that provider only, with a per-provider cooldown. Other providers are not probed. A model that was never advertised is a 404 without a probe.
+7. A model missing from a successful refresh stays in the route table for `missingTtl`, but is removed from `GET /v1/models` immediately. It becomes a 404 only after the TTL expires.
+8. Start the refresh timer (`refreshInterval`). The same isolated probe runs again; in-flight requests keep the route table they already looked up.
 
 `validateProxyConfig` must not leave credential fields copied onto the stored provider (or refresh must validate a copy). Applying `applySelectedCredential` in place makes a second validate report “credentials and legacy fields”; that currently aborts the whole refresh.
 
 Refresh never writes `config.json`. There is no last-known-good cache file: the committed seed/override list is `models`. Saving the Web editor still does not reload the process; dynamic probes are independent of that save path.
 
-Concurrent probes of the same provider (timer + `model-listing refresh`) single-flight, same as the editor cache.
+A config reload that changes only account fields (`enabled`, `maxInFlight`, `loadBalance`, selected credential, imported credentials) rebuilds the handlers against the new account but keeps the live dynamic routes. A route-affecting change (`baseUrl`, `kind`, `protocol`, static `models`, `modelListMode`, session headers) still rebuilds from the seed.
+
+Concurrent probes of the same provider (timer + `model-listing refresh` + a request miss) single-flight, same as the editor cache.
 
 ## Per-kind sources
 
@@ -135,7 +140,7 @@ An overlay `models` row is a sparse patch on that generated object. JSON-omitted
 
 ## Routing
 
-Request path is unchanged: `POST /v1/messages` or `/v1/responses` / `/v1/chat/completions`, look up `model` in the current table, rewrite to `providerModelName`, dispatch. During the first dynamic pass, unknown `model` → `503` + `Retry-After: 1`; after that pass, unknown `model` → `404 unknown model`, including fetched ids later marked `excluded` or dropped by a refresh.
+Request path is unchanged: `POST /v1/messages` or `/v1/responses` / `/v1/chat/completions`, look up `model` in the current table, rewrite to `providerModelName`, dispatch. On a miss, the proxy first joins the first pass or refreshes only the model’s last owner; it answers `404 unknown model` only when that work confirms the model is absent. A provider probe failure keeps the previous routes and answers `503` + `Retry-After: 1` for a still-missing model. Fetched ids later marked `excluded` or absent past `missingTtl` become 404.
 
 Do not pass through unlisted ids. A typo must not hit the wrong upstream.
 
@@ -225,7 +230,7 @@ Reuse and extend `./open_ai` tests:
 ## Implementation order (this repo only)
 
 1. Enrich `GET /v1/models` / `models-v2` from the current static table (`owned_by`, `protocol`, capacities when the config already has them). No dynamic probes yet. Existing clients keep working.
-2. Add nested `modelListing` (`mode` / `refreshInterval` / `probeTimeout`), provider `protocol`, and model `excluded`. `lint` understands them. Omitted `modelListing` preserves static configs. Do not add provider-level include/exclude or DSH/Grok flags.
+2. Add nested `modelListing` (`mode` / `refreshInterval` / `probeTimeout` / `missingTtl`), provider `protocol`, and model `excluded`. `lint` understands them. Omitted `modelListing` preserves static configs. Do not add provider-level include/exclude or DSH/Grok flags.
 3. Build the dynamic table from the four kind sources; start from the non-excluded seed; on success, listing ∪ overlays minus `excluded`.
 4. Interval refresh + `llm-proxy model-listing` / `model-listing refresh`.
 5. Web tree reads the current table and labels seed vs fetched.

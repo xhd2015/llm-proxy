@@ -37,6 +37,9 @@ type configModelListing struct {
 	Mode            string `json:"mode"`
 	RefreshInterval string `json:"refreshInterval,omitempty"`
 	ProbeTimeout    string `json:"probeTimeout,omitempty"`
+	// MissingTTL is how long a route removed from a provider's listing stays
+	// routable for sessions that already selected it. It is never advertised.
+	MissingTTL string `json:"missingTtl,omitempty"`
 }
 
 type configProvider = modelcatalog.Provider
@@ -683,10 +686,15 @@ type configHandler struct {
 	logger   *logutil.Logger
 	status   map[string]providerListingStatus
 	// warming is true until the first dynamic model-listing pass finishes.
-	// During that window a model that only exists in a provider catalogue is
-	// not routable yet, so an unknown model is a retryable 503 rather than a
-	// permanent 404.
-	warming bool
+	// A request that misses during that window joins the pass and retries;
+	// only a pass that cannot finish makes the miss retryable.
+	warming      bool
+	listingDone  chan struct{}
+	listingRun   bool
+	staleRoutes  map[string]staleRoute
+	modelOwners  map[string]string
+	providerRuns map[string]*providerRefreshCall
+	lastDemand   map[string]time.Time
 
 	// endpoint stays fixed for the lifetime of the handler: PublicBase in
 	// embedded mode, or the listen address for the standalone binary.
@@ -716,13 +724,24 @@ type effectiveHandlerRoute struct {
 func newConfigHandler(config proxyConfig, routes []effectiveRoute, logger *logutil.Logger) (*configHandler, error) {
 	endpoint := "http://" + config.Listen + "/v1"
 	dynamicListing, _ := modelListingDynamic(config)
-	h := &configHandler{routes: make(map[string]effectiveHandlerRoute, len(routes)), models: routes, endpoint: endpoint, config: config, logger: logger, status: seedListingStatus(config), warming: dynamicListing, startedAt: time.Now(), wake: make(chan struct{}, 1)}
+	listingDone := make(chan struct{})
+	if !dynamicListing {
+		close(listingDone)
+	}
+	h := &configHandler{
+		routes: make(map[string]effectiveHandlerRoute, len(routes)), models: routes, endpoint: endpoint,
+		config: config, logger: logger, status: seedListingStatus(config), warming: dynamicListing,
+		listingDone: listingDone, staleRoutes: map[string]staleRoute{}, modelOwners: map[string]string{},
+		providerRuns: map[string]*providerRefreshCall{}, lastDemand: map[string]time.Time{},
+		startedAt: time.Now(), wake: make(chan struct{}, 1),
+	}
 	for _, route := range routes {
 		handler, err := buildProviderHandler(route, endpoint, logger)
 		if err != nil {
 			return nil, fmt.Errorf("build route %q: %w", route.clientModelName, err)
 		}
 		h.routes[route.clientModelName] = effectiveHandlerRoute{route: route, handler: handler}
+		h.modelOwners[route.clientModelName] = route.provider.Name
 	}
 	// Collect the pools after the routes exist: building a commandcode route is
 	// what creates its provider's pool.
@@ -1114,17 +1133,24 @@ func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	model, _ := request["model"].(string)
 	entry, exists := h.lookupRoute(model)
-	bridged := exists && entry.route.protocolAdapter != "" &&
-		protocol == "openai-responses" && entry.route.protocol == "anthropic-messages"
 	if !exists {
-		if h.warmingUp() && h.dynamicListing() {
+		loaded, ok, loadErr := h.resolveMissingRoute(r.Context(), model)
+		if loadErr != nil {
+			if h.logger != nil {
+				h.logger.Printf("model %q lazy load: %v", model, loadErr)
+			}
 			w.Header().Set("Retry-After", "1")
-			http.Error(w, "model routing is warming up", http.StatusServiceUnavailable)
+			http.Error(w, "model listing is unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		http.Error(w, "unknown model", http.StatusNotFound)
-		return
+		if !ok {
+			http.Error(w, "unknown model", http.StatusNotFound)
+			return
+		}
+		entry = loaded
 	}
+	bridged := entry.route.protocolAdapter != "" &&
+		protocol == "openai-responses" && entry.route.protocol == "anthropic-messages"
 	if entry.route.protocol != protocol && !bridged {
 		http.Error(w, "unknown model", http.StatusNotFound)
 		return

@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +20,13 @@ const (
 	modelListingModeDynamic = "dynamic"
 	defaultListingRefresh   = time.Hour
 	defaultListingProbe     = 30 * time.Second
+	defaultListingMissing   = time.Hour
+	defaultDemandCooldown   = 30 * time.Second
+)
+
+var (
+	errDemandCooldown    = errors.New("provider refresh is cooling down")
+	errGenerationChanged = errors.New("config changed while listing was being fetched")
 )
 
 type listingEntry struct {
@@ -35,6 +43,16 @@ type providerListingStatus struct {
 	Error     string
 	Source    string
 	Seed      bool
+}
+
+type staleRoute struct {
+	route        effectiveRoute
+	missingSince time.Time
+}
+
+type providerRefreshCall struct {
+	done chan struct{}
+	err  error
 }
 
 func modelListingDynamic(config proxyConfig) (bool, error) {
@@ -72,6 +90,12 @@ func validateModelListing(config proxyConfig) (bool, error) {
 			return true, fmt.Errorf("modelListing.probeTimeout: must be a positive duration")
 		}
 	}
+	if value := strings.TrimSpace(config.ModelListing.MissingTTL); value != "" {
+		parsed, parseErr := time.ParseDuration(value)
+		if parseErr != nil || parsed <= 0 {
+			return true, fmt.Errorf("modelListing.missingTtl: must be a positive duration")
+		}
+	}
 	return true, nil
 }
 
@@ -93,6 +117,17 @@ func modelListingProbeTimeout(config proxyConfig) time.Duration {
 	parsed, err := time.ParseDuration(config.ModelListing.ProbeTimeout)
 	if err != nil || parsed <= 0 {
 		return defaultListingProbe
+	}
+	return parsed
+}
+
+func modelListingMissingTTL(config proxyConfig) time.Duration {
+	if config.ModelListing == nil || strings.TrimSpace(config.ModelListing.MissingTTL) == "" {
+		return defaultListingMissing
+	}
+	parsed, err := time.ParseDuration(config.ModelListing.MissingTTL)
+	if err != nil || parsed <= 0 {
+		return defaultListingMissing
 	}
 	return parsed
 }
@@ -191,7 +226,7 @@ func (h *configHandler) listingStatusSnapshot() map[string]providerListingStatus
 // mode to dynamic at runtime.
 func (h *configHandler) refreshModelListingLoop(ctx context.Context) {
 	refresh := func() {
-		h.refreshModelListing(ctx)
+		h.startFullRefresh()
 	}
 	if h.dynamicListing() {
 		refresh()
@@ -231,27 +266,221 @@ func (h *configHandler) dynamicListing() bool {
 	return err == nil && dynamic
 }
 
+// startFullRefresh runs one full listing pass in the background. Requests only
+// wait for the pass they did not start; they never trigger another full walk.
+func (h *configHandler) startFullRefresh() {
+	h.mu.Lock()
+	if h.listingRun {
+		h.mu.Unlock()
+		return
+	}
+	h.listingRun = true
+	h.mu.Unlock()
+	go h.refreshModelListing(context.Background())
+}
+
+// ensureInitialListing starts the first pass if the loop has not reached it
+// yet. The request then joins that pass instead of launching its own.
+func (h *configHandler) ensureInitialListing() {
+	h.mu.Lock()
+	if !h.warming || h.listingRun {
+		h.mu.Unlock()
+		return
+	}
+	h.listingRun = true
+	h.mu.Unlock()
+	go h.refreshModelListing(context.Background())
+}
+
+// waitInitialListing waits for the first pass. It returns false only when the
+// caller's context expires first.
+func (h *configHandler) waitInitialListing(ctx context.Context) bool {
+	h.mu.RLock()
+	ready := !h.warming
+	done := h.listingDone
+	h.mu.RUnlock()
+	if ready {
+		return true
+	}
+	h.ensureInitialListing()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (h *configHandler) refreshModelListing(ctx context.Context) {
 	config := h.configSnapshot()
 	generation := h.generationSnapshot()
-	err := walkDynamicRoutes(ctx, config, h.logger, func(routes []effectiveRoute, status map[string]providerListingStatus) error {
-		// A probe that raced a config change describes the old config: drop it
-		// rather than resurrect routes that no longer exist.
-		return h.replaceRoutesAtGeneration(routes, status, generation)
-	})
-	if err != nil {
-		if h.logger != nil {
-			h.logger.Printf("model listing refresh failed: %v", err)
+	defer func() {
+		h.finishWarmup(generation)
+		h.mu.Lock()
+		h.listingRun = false
+		h.mu.Unlock()
+	}()
+	for _, provider := range config.Providers {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := h.runProviderRefresh(ctx, provider.Name, false); err != nil && h.logger != nil {
+			h.logger.Printf("model listing %s: %v", provider.Name, err)
 		}
 	}
-	// The first pass has finished, even when some provider kept its seed. From
-	// here an unknown model is a real configuration error, not a warm-up.
-	h.finishWarmup(generation)
+}
+
+// runProviderRefresh single-flights one provider. Full passes and on-demand
+// misses share the same in-flight call; a demand call also enforces the
+// provider cooldown so a typo cannot hammer an upstream.
+func (h *configHandler) runProviderRefresh(ctx context.Context, providerName string, demand bool) error {
+	providerName = strings.TrimSpace(providerName)
+	if providerName == "" {
+		return fmt.Errorf("provider name is required")
+	}
+	h.mu.Lock()
+	if call := h.providerRuns[providerName]; call != nil {
+		h.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if demand {
+		if last, ok := h.lastDemand[providerName]; ok && time.Since(last) < defaultDemandCooldown {
+			entry := h.status[providerName]
+			confirmed := entry.Error == "" && !entry.FetchedAt.IsZero()
+			h.mu.Unlock()
+			if confirmed {
+				return nil
+			}
+			return errDemandCooldown
+		}
+		h.lastDemand[providerName] = time.Now()
+	}
+	call := &providerRefreshCall{done: make(chan struct{})}
+	h.providerRuns[providerName] = call
+	generation := h.generation
+	h.mu.Unlock()
+
+	call.err = h.refreshProvider(ctx, providerName, generation)
+	close(call.done)
+	h.mu.Lock()
+	if h.providerRuns[providerName] == call {
+		delete(h.providerRuns, providerName)
+	}
+	h.mu.Unlock()
+	return call.err
+}
+
+// refreshProvider probes only one provider, merges its listing into the live
+// table, and keeps that provider's previous routes when the probe fails.
+func (h *configHandler) refreshProvider(ctx context.Context, providerName string, generation uint64) error {
+	config := h.configSnapshot()
+	var provider configProvider
+	found := false
+	for _, candidate := range config.Providers {
+		if candidate.Name == providerName {
+			provider = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("provider %q is not in the config", providerName)
+	}
+
+	timeout := modelListingProbeTimeout(config)
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	listed, source, err := fetchProviderListing(probeCtx, config, provider, timeout)
+	if err != nil {
+		h.recordProviderListingError(providerName, source, err, generation)
+		return err
+	}
+
+	h.mu.RLock()
+	models := append([]effectiveRoute(nil), h.models...)
+	stale := cloneStaleRoutes(h.staleRoutes)
+	status := cloneListingStatus(h.status)
+	h.mu.RUnlock()
+
+	byProvider := routesByProvider(models)
+	for _, entry := range stale {
+		byProvider[entry.route.provider.Name] = append(byProvider[entry.route.provider.Name], entry.route)
+	}
+	merged, mergeErr := routesForFetchedProvider(config, provider, listed, namesTakenByOthers(byProvider, providerName))
+	if mergeErr != nil {
+		h.recordProviderListingError(providerName, source, mergeErr, generation)
+		return mergeErr
+	}
+	combined := combineProviderRoutes(byProvider, providerName, merged)
+	if _, err := uniqueClientNames(combined); err != nil {
+		h.recordProviderListingError(providerName, source, err, generation)
+		return err
+	}
+
+	now := time.Now()
+	ttl := modelListingMissingTTL(config)
+	nextModels := replaceProviderModels(config, models, providerName, merged)
+	nextStale := make(map[string]staleRoute, len(stale))
+	for key, entry := range stale {
+		if entry.route.provider.Name == providerName {
+			continue
+		}
+		if now.Sub(entry.missingSince) > ttl {
+			continue
+		}
+		nextStale[key] = entry
+	}
+
+	mergedNames := make(map[string]bool, len(merged))
+	for _, route := range merged {
+		mergedNames[route.clientModelName] = true
+	}
+	previous := make([]effectiveRoute, 0)
+	for _, route := range models {
+		if route.provider.Name == providerName {
+			previous = append(previous, route)
+		}
+	}
+	for _, entry := range stale {
+		if entry.route.provider.Name == providerName {
+			previous = append(previous, entry.route)
+		}
+	}
+	for _, route := range previous {
+		if mergedNames[route.clientModelName] {
+			continue
+		}
+		if !keepStaleRoute(config, provider, route) {
+			continue
+		}
+		key := staleRouteKey(providerName, route.clientModelName)
+		missingSince := now
+		if previousEntry, ok := stale[key]; ok {
+			missingSince = previousEntry.missingSince
+		}
+		if now.Sub(missingSince) > ttl {
+			continue
+		}
+		nextStale[key] = staleRoute{route: route, missingSince: missingSince}
+	}
+
+	routes := make([]effectiveRoute, 0, len(nextModels)+len(nextStale))
+	routes = append(routes, nextModels...)
+	for _, entry := range nextStale {
+		routes = append(routes, entry.route)
+	}
+	status[providerName] = providerListingStatus{FetchedAt: now, Source: source}
+	return h.replaceRoutesAtGeneration(routes, nextModels, nextStale, status, generation)
 }
 
 // replaceRoutesAtGeneration installs probed routes only when the config they
 // were derived from is still current.
-func (h *configHandler) replaceRoutesAtGeneration(routes []effectiveRoute, status map[string]providerListingStatus, generation uint64) error {
+func (h *configHandler) replaceRoutesAtGeneration(routes, models []effectiveRoute, stale map[string]staleRoute, status map[string]providerListingStatus, generation uint64) error {
 	built, err := h.buildRouteTable(routes)
 	if err != nil {
 		return err
@@ -259,12 +488,186 @@ func (h *configHandler) replaceRoutesAtGeneration(routes []effectiveRoute, statu
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.generation != generation {
-		return nil
+		return errGenerationChanged
 	}
 	h.routes = built
-	h.models = routes
+	h.models = models
+	h.staleRoutes = stale
 	h.status = status
+	owners := make(map[string]string, len(h.modelOwners)+len(routes))
+	for name, owner := range h.modelOwners {
+		owners[name] = owner
+	}
+	for _, route := range routes {
+		owners[route.clientModelName] = route.provider.Name
+	}
+	h.modelOwners = owners
 	return nil
+}
+
+func (h *configHandler) recordProviderListingError(providerName, source string, err error, generation uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.generation != generation {
+		return
+	}
+	status := cloneListingStatus(h.status)
+	entry := status[providerName]
+	entry.Error = err.Error()
+	entry.Source = source
+	status[providerName] = entry
+	h.status = status
+}
+
+func replaceProviderModels(config proxyConfig, models []effectiveRoute, providerName string, replacement []effectiveRoute) []effectiveRoute {
+	byProvider := routesByProvider(models)
+	byProvider[providerName] = replacement
+	return flattenProviderRoutes(config, byProvider)
+}
+
+func keepStaleRoute(config proxyConfig, provider configProvider, route effectiveRoute) bool {
+	if providerModelListWhitelist(provider) {
+		return false
+	}
+	for _, model := range config.Models {
+		if model.Provider != provider.Name || model.ProviderModelName != route.providerModelName || model.Protocol != route.protocol {
+			continue
+		}
+		return !model.excluded()
+	}
+	return true
+}
+
+func staleRouteKey(providerName, clientModelName string) string {
+	return providerName + "\x00" + clientModelName
+}
+
+func cloneStaleRoutes(routes map[string]staleRoute) map[string]staleRoute {
+	copied := make(map[string]staleRoute, len(routes))
+	for key, entry := range routes {
+		copied[key] = entry
+	}
+	return copied
+}
+
+func (h *configHandler) staleRoutesSnapshot() map[string]staleRoute {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return cloneStaleRoutes(h.staleRoutes)
+}
+
+func rebindProviderRoutes(routes []effectiveRoute, config proxyConfig) []effectiveRoute {
+	providers := routeProvidersByName(config)
+	out := make([]effectiveRoute, len(routes))
+	copy(out, routes)
+	for index := range out {
+		if provider, ok := providers[out[index].provider.Name]; ok {
+			out[index].provider = provider
+		}
+	}
+	return out
+}
+
+func rebindStaleRoutes(routes map[string]staleRoute, config proxyConfig) map[string]staleRoute {
+	providers := routeProvidersByName(config)
+	out := make(map[string]staleRoute, len(routes))
+	for key, entry := range routes {
+		if provider, ok := providers[entry.route.provider.Name]; ok {
+			entry.route.provider = provider
+		}
+		out[key] = entry
+	}
+	return out
+}
+
+func routeProvidersByName(config proxyConfig) map[string]configProvider {
+	providers := make(map[string]configProvider, len(config.Providers))
+	for _, provider := range config.Providers {
+		applySelectedCredential(&provider)
+		providers[provider.Name] = provider
+	}
+	return providers
+}
+
+func staleRoutesOf(routes map[string]staleRoute) []effectiveRoute {
+	out := make([]effectiveRoute, 0, len(routes))
+	for _, entry := range routes {
+		out = append(out, entry.route)
+	}
+	return out
+}
+
+func cloneListingStatus(status map[string]providerListingStatus) map[string]providerListingStatus {
+	copied := make(map[string]providerListingStatus, len(status))
+	for key, entry := range status {
+		copied[key] = entry
+	}
+	return copied
+}
+
+func (h *configHandler) modelOwner(model string) (string, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	provider, ok := h.modelOwners[model]
+	return provider, ok
+}
+
+// unloadedProviders lists providers whose first successful listing has not
+// arrived. A cold-start miss may retry these even when no owner is known yet.
+func (h *configHandler) unloadedProviders() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]string, 0)
+	for _, provider := range h.config.Providers {
+		if h.status[provider.Name].FetchedAt.IsZero() {
+			out = append(out, provider.Name)
+		}
+	}
+	return out
+}
+
+// resolveMissingRoute implements the request-side lazy load:
+//   - join the first pass if it is still running;
+//   - otherwise refresh only the provider that last owned the model;
+//   - for a cold-start miss with no owner, retry providers that never loaded.
+func (h *configHandler) resolveMissingRoute(ctx context.Context, model string) (effectiveHandlerRoute, bool, error) {
+	if !h.dynamicListing() {
+		return effectiveHandlerRoute{}, false, nil
+	}
+	if !h.waitInitialListing(ctx) {
+		if err := ctx.Err(); err != nil {
+			return effectiveHandlerRoute{}, false, err
+		}
+		return effectiveHandlerRoute{}, false, fmt.Errorf("initial model listing did not finish")
+	}
+	if entry, ok := h.lookupRoute(model); ok {
+		return entry, true, nil
+	}
+
+	if owner, known := h.modelOwner(model); known {
+		if err := h.runProviderRefresh(ctx, owner, true); err != nil {
+			return effectiveHandlerRoute{}, false, err
+		}
+		if entry, ok := h.lookupRoute(model); ok {
+			return entry, true, nil
+		}
+		return effectiveHandlerRoute{}, false, nil
+	}
+
+	var lastErr error
+	for _, provider := range h.unloadedProviders() {
+		if err := h.runProviderRefresh(ctx, provider, true); err != nil {
+			lastErr = err
+			continue
+		}
+		if entry, ok := h.lookupRoute(model); ok {
+			return entry, true, nil
+		}
+	}
+	if lastErr != nil {
+		return effectiveHandlerRoute{}, false, lastErr
+	}
+	return effectiveHandlerRoute{}, false, nil
 }
 
 // warmingUp reports whether the first dynamic listing pass is still running.
@@ -280,6 +683,9 @@ func (h *configHandler) finishWarmup(generation uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.generation == generation {
+		if h.warming {
+			close(h.listingDone)
+		}
 		h.warming = false
 	}
 }

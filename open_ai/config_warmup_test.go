@@ -41,17 +41,14 @@ func TestConfigHandlerWarmingUnknownModelIsRetryable(t *testing.T) {
 	if got := recorder.Header().Get("Retry-After"); got != "1" {
 		t.Fatalf("Retry-After = %q, want 1", got)
 	}
-	if !strings.Contains(recorder.Body.String(), "warming up") {
+	if !strings.Contains(recorder.Body.String(), "unavailable") {
 		t.Fatalf("body = %q", recorder.Body.String())
 	}
 
 	handler.finishWarmup(handler.generationSnapshot())
 	recorder = postModel(handler, "not-listed-yet")
-	if recorder.Code != http.StatusNotFound {
-		t.Fatalf("status after warm-up = %d, want %d", recorder.Code, http.StatusNotFound)
-	}
-	if !strings.Contains(recorder.Body.String(), "unknown model") {
-		t.Fatalf("body after warm-up = %q", recorder.Body.String())
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status after warm-up = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
 	}
 }
 
@@ -125,15 +122,17 @@ func TestWalkDynamicRoutesAppliesEachProviderBeforeTheNext(t *testing.T) {
 	}
 }
 
-func TestRefreshModelListingPublishesDynamicRoute(t *testing.T) {
+func TestInitialRequestWaitsForDynamicListing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/models" {
-			http.NotFound(w, r)
+		if r.URL.Path == "/v1/models" {
+			time.Sleep(50 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "gpt-6.2-sol"}},
+			})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]any{{"id": "gpt-6.2-sol"}},
-		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"response"}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -149,13 +148,9 @@ func TestRefreshModelListingPublishesDynamicRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recorder := postModel(handler, "gpt-6.2-sol"); recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status before refresh = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
-	}
-
-	handler.refreshModelListing(context.Background())
-	if _, ok := handler.lookupRoute("gpt-6.2-sol"); !ok {
-		t.Fatal("dynamic listing did not publish gpt-6.2-sol")
+	recorder := postModel(handler, "gpt-6.2-sol")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status before refresh = %d, want %d (%s)", recorder.Code, http.StatusOK, recorder.Body.String())
 	}
 	if handler.warmingUp() {
 		t.Fatal("warm-up flag stayed set after the first refresh")
