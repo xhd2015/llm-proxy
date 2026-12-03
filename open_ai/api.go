@@ -67,7 +67,7 @@ Options:
   --commandcode-home DIR           Command Code config dir holding auth.json
                                    (default: ~/.commandcode)
   --commandcode-version VER        X-Command-Code-Version sent upstream
-                                   (default: 1.53.0)
+                                   (default: 1.93.6, or the installed cmd CLI version)
   --no-coalesce-thinking           flush every Command Code reasoning-delta
                                    and text-delta (default: coalesce both when
                                    the client sends thinking.display=summarized)

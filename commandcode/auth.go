@@ -17,7 +17,7 @@ const DefaultBaseURL = "https://api.commandcode.ai"
 
 // DefaultVersion is the X-Command-Code-Version sent upstream. The backend
 // rejects requests below a minimum version, so it is overridable by flag.
-const DefaultVersion = "1.53.0"
+const DefaultVersion = "1.93.6"
 
 // DefaultPort is the loopback port for the proxy (Codex uses 8891).
 const DefaultPort = 8892

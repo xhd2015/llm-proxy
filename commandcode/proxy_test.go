@@ -2,6 +2,7 @@ package commandcode
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -63,10 +64,11 @@ func newTestProxyOpts(t *testing.T, upstreamURL string, opts Options) *httptest.
 	}
 	h := &handler{
 		client: &Client{
-			BaseURL: upstreamURL,
-			Home:    writeAuth(t, `{"apiKey":"user_test","userName":"tester"}`),
-			Version: opts.Version,
-			HTTP:    http.DefaultClient,
+			BaseURL:       upstreamURL,
+			Home:          writeAuth(t, `{"apiKey":"user_test","userName":"tester"}`),
+			Version:       opts.Version,
+			VersionSource: opts.VersionSource,
+			HTTP:          http.DefaultClient,
 		},
 		opts:     opts,
 		endpoint: "http://localhost:8892/v1",
@@ -105,6 +107,21 @@ func postMessages(t *testing.T, url, body string) (*http.Response, string) {
 	data, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	return resp, string(data)
+}
+
+func TestProxySendsDetectedCLIVersion(t *testing.T) {
+	up, upstream := newUpstream(t, http.StatusOK, `{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":1}}
+`)
+	source := NewVersionSource("")
+	source.Run = func(context.Context, string) (string, error) { return "1.93.6", nil }
+	proxy := newTestProxyOpts(t, upstream.URL, Options{VersionSource: source})
+	resp, _ := postMessages(t, proxy.URL, `{"model":"m","stream":false,"messages":[{"role":"user","content":"hello"}]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if got := up.headers.Get("X-Command-Code-Version"); got != "1.93.6" {
+		t.Fatalf("X-Command-Code-Version = %q, want detected 1.93.6", got)
+	}
 }
 
 func TestProxySendsRequiredUpstreamHeaders(t *testing.T) {

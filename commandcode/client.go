@@ -14,9 +14,18 @@ type Client struct {
 	BaseURL string
 	// Home is the Command Code config directory holding auth.json.
 	Home string
-	// Version is sent as X-Command-Code-Version; the backend enforces a minimum.
-	Version string
-	HTTP    *http.Client
+	// Version is the explicit X-Command-Code-Version. VersionSource, when set,
+	// resolves it dynamically and takes precedence.
+	Version       string
+	VersionSource *VersionSource
+	HTTP          *http.Client
+}
+
+func (c *Client) resolvedVersion(ctx context.Context) string {
+	if c.VersionSource != nil {
+		return c.VersionSource.Version(ctx)
+	}
+	return c.Version
 }
 
 // Generate posts the translated request to /alpha/generate. Credentials are
@@ -39,7 +48,7 @@ func (c *Client) Generate(ctx context.Context, body *alphaRequest) (*http.Respon
 	req.Header.Set("Authorization", "Bearer "+auth.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "cli")
-	req.Header.Set("X-Command-Code-Version", c.Version)
+	req.Header.Set("X-Command-Code-Version", c.resolvedVersion(ctx))
 	req.Header.Set("X-Cli-Environment", "production")
 	// The same conversation id travels twice: threadId is what the body schema
 	// defines, x-session-id is the header the upstream's cache keys on.

@@ -122,6 +122,7 @@ func quotaSnapshotFrom(credit *CreditSnapshot) agentquota.Snapshot {
 type PoolOptions struct {
 	BaseURL        string
 	Version        string
+	VersionSource  *VersionSource
 	HTTP           *http.Client
 	RefreshEvery   time.Duration
 	Now            func() time.Time
@@ -166,8 +167,9 @@ func (a *account) Client() *Client { return a.client }
 // and the credit-shaped stats view; selection, parking and refusal semantics
 // live in quota.CommandCodePolicy.
 type AccountPool struct {
-	pool     *quota.Pool
-	registry *Registry
+	pool          *quota.Pool
+	registry      *Registry
+	versionSource *VersionSource
 
 	mu      sync.Mutex
 	clients map[string]*Client
@@ -182,6 +184,12 @@ func NewAccountPool(configs []AccountConfig, opts PoolOptions) (*AccountPool, er
 	if opts.BaseURL == "" {
 		opts.BaseURL = DefaultBaseURL
 	}
+	if opts.VersionSource == nil {
+		opts.VersionSource = NewVersionSource(opts.Version)
+	}
+	if opts.Version == "" {
+		opts.Version = DefaultVersion
+	}
 	if opts.Fetch == nil {
 		opts.Fetch = FetchCredits(opts.BaseURL)
 	}
@@ -195,14 +203,14 @@ func NewAccountPool(configs []AccountConfig, opts PoolOptions) (*AccountPool, er
 		opts.Settings.RefreshEvery = opts.RefreshEvery
 	}
 	registry := NewRegistry(RegistryOptions{Window: opts.SessionWindow, TTL: opts.SessionTTL})
-	wrapper := &AccountPool{registry: registry, clients: map[string]*Client{}, options: opts}
+	wrapper := &AccountPool{registry: registry, versionSource: opts.VersionSource, clients: map[string]*Client{}, options: opts}
 	accounts := make([]quota.AccountConfig, 0, len(configs))
 	for _, config := range configs {
 		name := config.Name
 		if name == "" {
 			name = config.Home
 		}
-		client := &Client{BaseURL: opts.BaseURL, Home: config.Home, Version: opts.Version, HTTP: opts.HTTP}
+		client := &Client{BaseURL: opts.BaseURL, Home: config.Home, Version: opts.Version, VersionSource: opts.VersionSource, HTTP: opts.HTTP}
 		wrapper.clients[name] = client
 		accounts = append(accounts, quota.AccountConfig{
 			Name:        name,
@@ -264,7 +272,7 @@ func (p *AccountPool) Configure(configs []AccountConfig, settings PoolSettings) 
 		}
 		client := p.clients[name]
 		if client == nil || client.Home != config.Home {
-			client = &Client{BaseURL: p.options.BaseURL, Home: config.Home, Version: p.options.Version, HTTP: p.options.HTTP}
+			client = &Client{BaseURL: p.options.BaseURL, Home: config.Home, Version: p.options.Version, VersionSource: p.versionSource, HTTP: p.options.HTTP}
 			p.clients[name] = client
 		}
 		accounts = append(accounts, quota.AccountConfig{
@@ -419,6 +427,21 @@ func (p *AccountPool) Snapshot() []AccountStat {
 // quotaBlocked reports whether the named account is parked for quota.
 func (p *AccountPool) quotaBlocked(name string) bool {
 	return p.pool.AccountParked(name)
+}
+
+// Version returns the client version that will be sent upstream.
+func (p *AccountPool) Version(ctx context.Context) string {
+	if p.versionSource != nil {
+		return p.versionSource.Version(ctx)
+	}
+	return p.options.Version
+}
+
+// InvalidateVersion drops the cached CLI detection after an upgrade_required.
+func (p *AccountPool) InvalidateVersion() {
+	if p.versionSource != nil {
+		p.versionSource.Invalidate()
+	}
 }
 
 // Close stops the refresher.

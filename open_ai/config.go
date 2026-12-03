@@ -1008,10 +1008,11 @@ func commandCodePoolFor(provider modelcatalog.Provider) (*commandcode.AccountPoo
 		return pool, nil
 	}
 	pool, err := commandcode.NewAccountPool(accounts, commandcode.PoolOptions{
-		BaseURL:  provider.BaseURL,
-		Version:  provider.Version,
-		Settings: commandCodePoolSettings(provider),
-		Fetch:    commandCodeUsageFetcher,
+		BaseURL:       provider.BaseURL,
+		Version:       provider.Version,
+		VersionSource: commandcode.NewVersionSource(provider.Version),
+		Settings:      commandCodePoolSettings(provider),
+		Fetch:         commandCodeUsageFetcher,
 	})
 	if err != nil {
 		return nil, err

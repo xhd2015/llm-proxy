@@ -23,6 +23,8 @@ type Options struct {
 	Home string
 	// Version is sent as X-Command-Code-Version.
 	Version string
+	// VersionSource, when set, resolves the version dynamically.
+	VersionSource *VersionSource
 	// BaseURL overrides the Command Code API base (default DefaultBaseURL).
 	BaseURL string
 	// Port is the loopback listen port (default DefaultPort).
@@ -99,6 +101,7 @@ func NewHandler(opts Options) (http.Handler, error) {
 		built, err := NewAccountPool(accounts, PoolOptions{
 			BaseURL:       opts.BaseURL,
 			Version:       opts.Version,
+			VersionSource: opts.VersionSource,
 			HTTP:          opts.HTTP,
 			RefreshEvery:  opts.RefreshEvery,
 			SessionWindow: opts.SessionWindow,
@@ -112,10 +115,11 @@ func NewHandler(opts Options) (http.Handler, error) {
 
 	h := &handler{
 		client: &Client{
-			BaseURL: opts.BaseURL,
-			Home:    opts.Home,
-			Version: opts.Version,
-			HTTP:    opts.HTTP,
+			BaseURL:       opts.BaseURL,
+			Home:          opts.Home,
+			Version:       opts.Version,
+			VersionSource: opts.VersionSource,
+			HTTP:          opts.HTTP,
 		},
 		pool:     pool,
 		registry: pool.Registry(),
@@ -227,6 +231,16 @@ func logAdjustUsageForDSH(byModel map[string]bool) {
 // logf writes a brief line. Like the other proxy modes, the terminal always
 // shows the brief line; -v adds headers/body and --log always receives full
 // detail, so the terminal stays readable while the file is complete.
+func (h *handler) clientVersion(ctx context.Context) string {
+	if h.pool != nil {
+		return h.pool.Version(ctx)
+	}
+	if h.opts.VersionSource != nil {
+		return h.opts.VersionSource.Version(ctx)
+	}
+	return h.opts.Version
+}
+
 func (h *handler) logf(format string, args ...any) {
 	log.Printf(format, args...)
 	h.fullLogf(format, args...)
@@ -310,7 +324,7 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		errBody := readErrorBody(resp)
-		upErr := translateUpstreamError(resp.StatusCode, errBody, h.opts.Version)
+		upErr := translateUpstreamError(resp.StatusCode, errBody, h.clientVersion(r.Context()))
 		h.logf("Error Response body: %s", string(errBody))
 		writeAnthropicError(w, upErr.Status, upErr.Type, upErr.Message)
 		return
@@ -500,6 +514,9 @@ func (h *handler) send(ctx context.Context, alphaReq *alphaRequest, session *Ses
 		// The body is read here for every non-OK answer: the quota refusal is
 		// only recognisable from it, and nothing else may hold the body open.
 		body := readLimited(resp, 1<<16)
+		if IsUpgradeRequired(body) {
+			h.pool.InvalidateVersion()
+		}
 		refusal := h.pool.ClassifyRefusal(entry.name, resp.StatusCode, body)
 		if refusal.Kind != llmquota.RefusalRequest {
 			parked := h.pool.BlockRefusal(entry.name, refusal)
