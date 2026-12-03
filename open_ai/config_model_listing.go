@@ -234,23 +234,19 @@ func (h *configHandler) dynamicListing() bool {
 func (h *configHandler) refreshModelListing(ctx context.Context) {
 	config := h.configSnapshot()
 	generation := h.generationSnapshot()
-	routes, status, err := refreshDynamicRoutes(ctx, config, h.logger)
+	err := walkDynamicRoutes(ctx, config, h.logger, func(routes []effectiveRoute, status map[string]providerListingStatus) error {
+		// A probe that raced a config change describes the old config: drop it
+		// rather than resurrect routes that no longer exist.
+		return h.replaceRoutesAtGeneration(routes, status, generation)
+	})
 	if err != nil {
 		if h.logger != nil {
 			h.logger.Printf("model listing refresh failed: %v", err)
 		}
-		return
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	// A probe that raced a config change describes the old config: drop it
-	// rather than resurrect routes that no longer exist.
-	if err := h.replaceRoutesAtGeneration(routes, status, generation); err != nil {
-		if h.logger != nil {
-			h.logger.Printf("model listing apply failed: %v", err)
-		}
-	}
+	// The first pass has finished, even when some provider kept its seed. From
+	// here an unknown model is a real configuration error, not a warm-up.
+	h.finishWarmup(generation)
 }
 
 // replaceRoutesAtGeneration installs probed routes only when the config they
@@ -271,43 +267,93 @@ func (h *configHandler) replaceRoutesAtGeneration(routes []effectiveRoute, statu
 	return nil
 }
 
+// warmingUp reports whether the first dynamic listing pass is still running.
+func (h *configHandler) warmingUp() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.warming
+}
+
+// finishWarmup clears the warm-up flag only for the config generation that
+// started the pass; a reload owns the next pass.
+func (h *configHandler) finishWarmup(generation uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.generation == generation {
+		h.warming = false
+	}
+}
+
+// refreshDynamicRoutes returns the final route table for callers that only
+// need the completed result.
 func refreshDynamicRoutes(ctx context.Context, config proxyConfig, logger *logutil.Logger) ([]effectiveRoute, map[string]providerListingStatus, error) {
-	seed, err := validateProxyConfig(config)
+	var routes []effectiveRoute
+	var status map[string]providerListingStatus
+	err := walkDynamicRoutes(ctx, config, logger, func(next []effectiveRoute, nextStatus map[string]providerListingStatus) error {
+		routes = next
+		status = nextStatus
+		return nil
+	})
 	if err != nil {
 		return nil, nil, err
+	}
+	return routes, status, nil
+}
+
+// walkDynamicRoutes probes one provider at a time and applies the merged table
+// after each probe. The listener can therefore serve a provider's models while
+// a later provider is still slow or unreachable, instead of waiting for the
+// whole set before publishing any of them.
+func walkDynamicRoutes(ctx context.Context, config proxyConfig, logger *logutil.Logger, apply func([]effectiveRoute, map[string]providerListingStatus) error) error {
+	seed, err := validateProxyConfig(config)
+	if err != nil {
+		return err
 	}
 	status := seedListingStatus(config)
 	byProvider := routesByProvider(seed)
 	timeout := modelListingProbeTimeout(config)
 	for _, provider := range config.Providers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		listed, source, fetchErr := fetchProviderListing(ctx, config, provider, timeout)
 		if fetchErr != nil {
 			status[provider.Name] = providerListingStatus{Seed: true, Error: fetchErr.Error(), Source: source}
 			if logger != nil {
 				logger.Printf("model listing %s: %v; keeping seed", provider.Name, fetchErr)
 			}
-			continue
-		}
-		merged, mergeErr := routesForFetchedProvider(config, provider, listed, namesTakenByOthers(byProvider, provider.Name))
-		if mergeErr != nil {
-			status[provider.Name] = providerListingStatus{Seed: true, Error: mergeErr.Error(), Source: source}
-			if logger != nil {
-				logger.Printf("model listing %s: %v; keeping seed", provider.Name, mergeErr)
+		} else {
+			merged, mergeErr := routesForFetchedProvider(config, provider, listed, namesTakenByOthers(byProvider, provider.Name))
+			if mergeErr != nil {
+				status[provider.Name] = providerListingStatus{Seed: true, Error: mergeErr.Error(), Source: source}
+				if logger != nil {
+					logger.Printf("model listing %s: %v; keeping seed", provider.Name, mergeErr)
+				}
+			} else {
+				combined := combineProviderRoutes(byProvider, provider.Name, merged)
+				if _, err := uniqueClientNames(combined); err != nil {
+					status[provider.Name] = providerListingStatus{Seed: true, Error: err.Error(), Source: source}
+					if logger != nil {
+						logger.Printf("model listing %s: %v; keeping seed", provider.Name, err)
+					}
+				} else {
+					byProvider[provider.Name] = merged
+					status[provider.Name] = providerListingStatus{FetchedAt: time.Now(), Source: source}
+				}
 			}
-			continue
 		}
-		combined := combineProviderRoutes(byProvider, provider.Name, merged)
-		if _, err := uniqueClientNames(combined); err != nil {
-			status[provider.Name] = providerListingStatus{Seed: true, Error: err.Error(), Source: source}
-			if logger != nil {
-				logger.Printf("model listing %s: %v; keeping seed", provider.Name, err)
-			}
-			continue
+
+		// Hand the apply callback its own status map: the next provider mutates
+		// the live map, and the applied snapshot must stay stable.
+		statusSnapshot := make(map[string]providerListingStatus, len(status))
+		for name, state := range status {
+			statusSnapshot[name] = state
 		}
-		byProvider[provider.Name] = merged
-		status[provider.Name] = providerListingStatus{FetchedAt: time.Now(), Source: source}
+		if err := apply(flattenProviderRoutes(config, byProvider), statusSnapshot); err != nil {
+			return err
+		}
 	}
-	return flattenProviderRoutes(config, byProvider), status, nil
+	return nil
 }
 
 func routesByProvider(routes []effectiveRoute) map[string][]effectiveRoute {

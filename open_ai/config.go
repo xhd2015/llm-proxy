@@ -682,6 +682,11 @@ type configHandler struct {
 	config   proxyConfig
 	logger   *logutil.Logger
 	status   map[string]providerListingStatus
+	// warming is true until the first dynamic model-listing pass finishes.
+	// During that window a model that only exists in a provider catalogue is
+	// not routable yet, so an unknown model is a retryable 503 rather than a
+	// permanent 404.
+	warming bool
 
 	// endpoint stays fixed for the lifetime of the handler: PublicBase in
 	// embedded mode, or the listen address for the standalone binary.
@@ -710,7 +715,8 @@ type effectiveHandlerRoute struct {
 
 func newConfigHandler(config proxyConfig, routes []effectiveRoute, logger *logutil.Logger) (*configHandler, error) {
 	endpoint := "http://" + config.Listen + "/v1"
-	h := &configHandler{routes: make(map[string]effectiveHandlerRoute, len(routes)), models: routes, endpoint: endpoint, config: config, logger: logger, status: seedListingStatus(config), startedAt: time.Now(), wake: make(chan struct{}, 1)}
+	dynamicListing, _ := modelListingDynamic(config)
+	h := &configHandler{routes: make(map[string]effectiveHandlerRoute, len(routes)), models: routes, endpoint: endpoint, config: config, logger: logger, status: seedListingStatus(config), warming: dynamicListing, startedAt: time.Now(), wake: make(chan struct{}, 1)}
 	for _, route := range routes {
 		handler, err := buildProviderHandler(route, endpoint, logger)
 		if err != nil {
@@ -1110,7 +1116,16 @@ func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry, exists := h.lookupRoute(model)
 	bridged := exists && entry.route.protocolAdapter != "" &&
 		protocol == "openai-responses" && entry.route.protocol == "anthropic-messages"
-	if !exists || (entry.route.protocol != protocol && !bridged) {
+	if !exists {
+		if h.warmingUp() && h.dynamicListing() {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "model routing is warming up", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "unknown model", http.StatusNotFound)
+		return
+	}
+	if entry.route.protocol != protocol && !bridged {
 		http.Error(w, "unknown model", http.StatusNotFound)
 		return
 	}

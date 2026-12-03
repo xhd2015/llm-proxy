@@ -100,10 +100,11 @@ The process holds one table:
 Startup when `modelListing.mode` is `"dynamic"`:
 
 1. Materialize routes from non-excluded `models` rows (the seed). Empty seed → empty table; still bind the listener.
-2. Probe every provider in parallel immediately (do not wait for `refreshInterval`). One failure does not cancel the others.
+2. Probe providers in config order immediately (do not wait for `refreshInterval`). Apply the merged table after each probe, so a fast provider’s models become routable while a later provider is still being probed.
 3. A successful probe rebuilds that provider’s slice: listing ∪ overlays, minus `excluded`.
 4. A failed probe leaves that provider on the seed. Log a warning.
-5. Start the refresh timer (`refreshInterval`). The same isolated probe runs again; in-flight requests keep the route table they already looked up.
+5. Until the first pass finishes, an unknown model answers `503` with `Retry-After: 1` (warming). After it finishes, an unknown model is the usual `404`.
+6. Start the refresh timer (`refreshInterval`). The same isolated probe runs again; in-flight requests keep the route table they already looked up.
 
 `validateProxyConfig` must not leave credential fields copied onto the stored provider (or refresh must validate a copy). Applying `applySelectedCredential` in place makes a second validate report “credentials and legacy fields”; that currently aborts the whole refresh.
 
@@ -134,7 +135,7 @@ An overlay `models` row is a sparse patch on that generated object. JSON-omitted
 
 ## Routing
 
-Request path is unchanged: `POST /v1/messages` or `/v1/responses` / `/v1/chat/completions`, look up `model` in the current table, rewrite to `providerModelName`, dispatch. Unknown `model` → `404 unknown model`, including fetched ids later marked `excluded` or dropped by a refresh.
+Request path is unchanged: `POST /v1/messages` or `/v1/responses` / `/v1/chat/completions`, look up `model` in the current table, rewrite to `providerModelName`, dispatch. During the first dynamic pass, unknown `model` → `503` + `Retry-After: 1`; after that pass, unknown `model` → `404 unknown model`, including fetched ids later marked `excluded` or dropped by a refresh.
 
 Do not pass through unlisted ids. A typo must not hit the wrong upstream.
 
