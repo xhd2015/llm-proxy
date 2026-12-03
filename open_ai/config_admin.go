@@ -26,6 +26,10 @@ func (h *configHandler) serveAdmin(w http.ResponseWriter, r *http.Request) bool 
 		return false
 	}
 	route := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, AdminPrefix), "/")
+	if strings.HasPrefix(route, "/quotas/") && strings.HasSuffix(route, "/import") {
+		name := strings.TrimSuffix(strings.TrimPrefix(route, "/quotas/"), "/import")
+		return h.serveQuotaImport(w, r, name)
+	}
 	switch route {
 	case "/status":
 		if !adminMethod(w, r, http.MethodGet) {

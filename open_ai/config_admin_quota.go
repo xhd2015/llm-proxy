@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 	"github.com/xhd2015/llm-proxy/commandcode"
 )
 
@@ -311,4 +312,322 @@ func applyQuotaProviderSettings(provider *configProvider, request quotaSettingsR
 		}
 	}
 	return nil
+}
+
+// quotaImportAccount is one target credential in a full-list import.
+type quotaImportAccount struct {
+	Name        string `json:"name"`
+	Home        string `json:"home,omitempty"`
+	TokenFile   string `json:"tokenFile,omitempty"`
+	BaseURL     string `json:"baseUrl,omitempty"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	MaxInFlight *int   `json:"maxInFlight,omitempty"`
+}
+
+type quotaImportRequest struct {
+	DryRun   bool                 `json:"dryRun"`
+	Accounts []quotaImportAccount `json:"accounts"`
+}
+
+type quotaImportChange struct {
+	Name    string `json:"name"`
+	Key     string `json:"key"`
+	Action  string `json:"action"`
+	Reason  string `json:"reason,omitempty"`
+	Enabled bool   `json:"enabled"`
+}
+
+type quotaImportReport struct {
+	Provider  string              `json:"provider"`
+	Quota     string              `json:"quota"`
+	DryRun    bool                `json:"dryRun"`
+	Added     int                 `json:"added"`
+	Updated   int                 `json:"updated"`
+	Removed   int                 `json:"removed"`
+	Unchanged int                 `json:"unchanged"`
+	Changes   []quotaImportChange `json:"changes"`
+}
+
+// serveQuotaImport answers POST /_llmproxy/quotas/{provider}/import.
+func (h *configHandler) serveQuotaImport(w http.ResponseWriter, r *http.Request, providerName string) bool {
+	if r.Method != http.MethodPost {
+		writeAdminError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return true
+	}
+	if !adminGuarded(w, r) || !adminLocal(w, r) {
+		return true
+	}
+	var request quotaImportRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, adminMaxBody))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return true
+	}
+	report, err := h.ImportQuotaAccounts(providerName, request)
+	if err != nil {
+		writeAdminResult(w, nil, err)
+		return true
+	}
+	writeAdminJSON(w, http.StatusOK, report)
+	return true
+}
+
+// ImportQuotaAccounts applies a full target list for one provider. Accounts in
+// the list are added or updated; credentials absent from the list are removed.
+// A dry run computes the same diff without writing the file.
+func (h *configHandler) ImportQuotaAccounts(providerName string, request quotaImportRequest) (quotaImportReport, error) {
+	providerName = strings.TrimSpace(providerName)
+	if providerName == "" {
+		return quotaImportReport{}, adminError(http.StatusBadRequest, "provider is required")
+	}
+	if strings.TrimSpace(h.configPath) == "" {
+		return quotaImportReport{}, adminError(http.StatusConflict, "llm-proxy has no config file; import needs --config")
+	}
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+	store, err := newConfigWebStore(h.configPath)
+	if err != nil {
+		return quotaImportReport{}, adminError(http.StatusInternalServerError, "open config: %v", err)
+	}
+	text, revision, err := store.read()
+	if err != nil {
+		return quotaImportReport{}, adminError(http.StatusInternalServerError, "read config: %v", err)
+	}
+	config, err := decodeProxyConfig([]byte(text))
+	if err != nil {
+		return quotaImportReport{}, adminError(http.StatusBadRequest, "%v", err)
+	}
+	report := quotaImportReport{Provider: providerName, DryRun: request.DryRun}
+	found := false
+	for i := range config.Providers {
+		provider := &config.Providers[i]
+		if provider.Name != providerName {
+			continue
+		}
+		source := providerQuotaSource(*provider)
+		if source == "" {
+			return quotaImportReport{}, adminError(http.StatusNotFound, "config has no quota provider %q", providerName)
+		}
+		report.Quota = source
+		changes, err := applyQuotaImport(provider, request.Accounts)
+		if err != nil {
+			return quotaImportReport{}, adminError(http.StatusBadRequest, "%v", err)
+		}
+		report.Changes = changes
+		for _, change := range changes {
+			switch change.Action {
+			case "added":
+				report.Added++
+			case "updated":
+				report.Updated++
+			case "removed":
+				report.Removed++
+			case "unchanged":
+				report.Unchanged++
+			}
+		}
+		found = true
+		break
+	}
+	if !found {
+		return quotaImportReport{}, adminError(http.StatusNotFound, "config has no provider %q", providerName)
+	}
+	if request.DryRun {
+		return report, nil
+	}
+	encoded, err := encodeProxyConfig(config)
+	if err != nil {
+		return quotaImportReport{}, adminError(http.StatusInternalServerError, "%v", err)
+	}
+	next, seeded, diagnostics := inspectProxyConfigBytes(encoded)
+	if err := diagnosticErrors(diagnostics); err != nil {
+		return quotaImportReport{}, adminError(http.StatusBadRequest, "import: %v", err)
+	}
+	current := h.configSnapshot()
+	if next.Listen != current.Listen {
+		return quotaImportReport{}, adminError(http.StatusConflict, "import would change listen from %q to %q", current.Listen, next.Listen)
+	}
+	if _, err := h.buildRouteTable(seeded); err != nil {
+		return quotaImportReport{}, adminError(http.StatusInternalServerError, "import: %v", err)
+	}
+	if _, _, err := configSaveText(store, string(encoded), revision); err != nil {
+		return quotaImportReport{}, adminError(http.StatusConflict, "write config: %v", err)
+	}
+	if _, err := h.reloadFrom(next, seeded); err != nil {
+		return quotaImportReport{}, adminError(http.StatusInternalServerError, "apply import: %v", err)
+	}
+	h.wakeModelListingLoop()
+	return report, nil
+}
+
+// applyQuotaImport mutates one provider's credential list to the target set.
+func applyQuotaImport(provider *configProvider, accounts []quotaImportAccount) ([]quotaImportChange, error) {
+	source := providerQuotaSource(*provider)
+	if source == "" {
+		return nil, fmt.Errorf("provider %q has no quota source", provider.Name)
+	}
+	if len(accounts) == 0 {
+		return nil, fmt.Errorf("an import must keep at least one account")
+	}
+	existing := make(map[string]configCredential, len(provider.Credentials))
+	for _, credential := range provider.Credentials {
+		key := credentialKey(credential, source)
+		if key != "" {
+			existing[key] = credential
+		}
+	}
+	matched := map[string]bool{}
+	target := make([]configCredential, 0, len(accounts))
+	byName := map[string]bool{}
+	changes := make([]quotaImportChange, 0, len(accounts)+len(provider.Credentials))
+	inheritBaseURL := ""
+	for _, credential := range provider.Credentials {
+		if strings.TrimSpace(credential.BaseURL) != "" {
+			inheritBaseURL = strings.TrimSpace(credential.BaseURL)
+			break
+		}
+	}
+	for _, account := range accounts {
+		key, err := importAccountKey(account, source)
+		if err != nil {
+			return nil, err
+		}
+		if key == "" {
+			return nil, fmt.Errorf("account %q has no key", account.Name)
+		}
+		previous, exists := existing[key]
+		matched[key] = true
+		name := strings.TrimSpace(account.Name)
+		if exists && strings.TrimSpace(previous.Name) != "" {
+			name = previous.Name
+		}
+		if name == "" {
+			name = key
+		}
+		if byName[name] {
+			name = uniqueCredentialName(name, byName)
+		}
+		byName[name] = true
+		next := previous
+		next.Name = name
+		if source == "commandcode" {
+			next.Home = key
+			next.TokenFile = ""
+			next.BaseURL = ""
+		} else {
+			next.Home = ""
+			next.TokenFile = key
+			next.BaseURL = strings.TrimSpace(account.BaseURL)
+			if next.BaseURL == "" {
+				next.BaseURL = inheritBaseURL
+			}
+		}
+		enabled := true
+		if exists && previous.Enabled != nil {
+			enabled = *previous.Enabled
+		}
+		if account.Enabled != nil {
+			enabled = *account.Enabled
+		}
+		next.Enabled = quotaBoolPtr(enabled)
+		maxInFlight := 0
+		if exists && previous.MaxInFlight != nil {
+			maxInFlight = *previous.MaxInFlight
+		}
+		if account.MaxInFlight != nil {
+			maxInFlight = *account.MaxInFlight
+		}
+		if maxInFlight < 0 || maxInFlight > maxAccountInFlight {
+			return nil, fmt.Errorf("maxInFlight must be between 0 and %s", strconv.Itoa(maxAccountInFlight))
+		}
+		next.MaxInFlight = quotaIntPtr(maxInFlight)
+		target = append(target, next)
+		action, reason := "added", ""
+		if exists {
+			var reasons []string
+			if pointerBool(previous.Enabled) != enabled {
+				reasons = append(reasons, fmt.Sprintf("enabled %t → %t", pointerBool(previous.Enabled), enabled))
+			}
+			if pointerInt(previous.MaxInFlight) != maxInFlight {
+				reasons = append(reasons, fmt.Sprintf("maxInFlight %d → %d", pointerInt(previous.MaxInFlight), maxInFlight))
+			}
+			if len(reasons) == 0 {
+				action = "unchanged"
+			} else {
+				action = "updated"
+				reason = strings.Join(reasons, ", ")
+			}
+		}
+		changes = append(changes, quotaImportChange{Name: name, Key: key, Action: action, Reason: reason, Enabled: enabled})
+	}
+	for key, credential := range existing {
+		if matched[key] {
+			continue
+		}
+		changes = append(changes, quotaImportChange{Name: credential.Name, Key: key, Action: "removed", Reason: "not selected", Enabled: pointerBool(credential.Enabled)})
+	}
+	if len(target) == 0 {
+		return nil, fmt.Errorf("an import must keep at least one account")
+	}
+	provider.Credentials = target
+	if provider.LoadBalance != nil && !*provider.LoadBalance {
+		hasSelected := false
+		for i := range provider.Credentials {
+			if provider.Credentials[i].Selected {
+				hasSelected = true
+				break
+			}
+		}
+		if !hasSelected {
+			provider.Credentials[0].Selected = true
+		}
+	}
+	return changes, nil
+}
+
+func importAccountKey(account quotaImportAccount, source string) (string, error) {
+	if source == "commandcode" {
+		key := strings.TrimSpace(account.Home)
+		if key == "" {
+			return "", fmt.Errorf("account %q is missing home", account.Name)
+		}
+		return pathfmt.Expand(key), nil
+	}
+	key := strings.TrimSpace(account.TokenFile)
+	if key == "" {
+		return "", fmt.Errorf("account %q is missing tokenFile", account.Name)
+	}
+	return pathfmt.Expand(key), nil
+}
+
+func credentialKey(credential configCredential, source string) string {
+	if source == "commandcode" {
+		return pathfmt.Expand(strings.TrimSpace(credential.Home))
+	}
+	return pathfmt.Expand(strings.TrimSpace(credential.TokenFile))
+}
+
+func uniqueCredentialName(name string, used map[string]bool) string {
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s-%d", name, i)
+		if !used[candidate] {
+			return candidate
+		}
+	}
+}
+
+func quotaBoolPtr(value bool) *bool { return &value }
+func quotaIntPtr(value int) *int    { return &value }
+func pointerBool(value *bool) bool {
+	if value == nil {
+		return true
+	}
+	return *value
+}
+func pointerInt(value *int) int {
+	if value == nil {
+		return 0
+	}
+	return *value
 }
