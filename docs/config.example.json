@@ -1,6 +1,9 @@
 {
   "listen": "127.0.0.1:8890",
   "log": "/tmp/llm-proxy.log",
+  "stats": {
+    "dir": "~/.llm-proxy/stats"
+  },
   "providers": [
     {
       "name": "commandcode",

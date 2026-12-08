@@ -61,6 +61,10 @@ type Options struct {
 	LiveSessionFor time.Duration
 	// RefreshEvery is the quota refresh interval.
 	RefreshEvery time.Duration
+	// OnAccount, when set, is told which credential served a request. The
+	// config-mode proxy uses it to attribute per-round statistics without this
+	// package importing the stats sink.
+	OnAccount func(ctx context.Context, account string)
 }
 
 // NewHandler validates credentials and returns the Command Code HTTP handler.
@@ -239,6 +243,14 @@ func (h *handler) clientVersion(ctx context.Context) string {
 		return h.opts.VersionSource.Version(ctx)
 	}
 	return h.opts.Version
+}
+
+// recordAccount reports the credential that answered, when a listener is set.
+func (h *handler) recordAccount(ctx context.Context, account string) {
+	if h.opts.OnAccount == nil || account == "" {
+		return
+	}
+	h.opts.OnAccount(ctx, account)
 }
 
 func (h *handler) logf(format string, args ...any) {
@@ -485,6 +497,7 @@ func (h *handler) send(ctx context.Context, alphaReq *alphaRequest, session *Ses
 		resp, err := entry.Client().Generate(ctx, alphaReq)
 		if err == nil && resp.StatusCode == http.StatusOK {
 			h.logf("Route: session=%s account=%s attempt=%d", shortID(sessionID(session)), entry.name, attempt+1)
+			h.recordAccount(ctx, entry.name)
 			account := entry.name
 			released := false
 			cleanup := func() {

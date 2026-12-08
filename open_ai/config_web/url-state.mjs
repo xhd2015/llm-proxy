@@ -1,4 +1,4 @@
-export const editorTabs = ['models', 'providers', 'raw', 'preview', 'compare'];
+export const editorTabs = ['models', 'providers', 'stats', 'raw', 'preview', 'compare'];
 export const editorRunners = ['dsh', 'codex', 'grok'];
 // The compare tab reads agent-runner catalogs rather than previewing a DSH
 // export, so its runner set is the catalog kinds, not the preview runners.
@@ -17,10 +17,13 @@ export function parseEditorURL(search) {
   // A probed provider is compared by endpoint, so the compare tab can carry one
   // instead of a catalog runner.
   const provider = tab === 'compare' ? params.get('provider') || '' : '';
-  return {tab, runner, file, model, edit, diff, provider};
+  const window = tab === 'stats' ? params.get('window') || '' : '';
+  const groupBy = tab === 'stats' ? params.get('groupBy') || '' : '';
+  const statsRunner = tab === 'stats' ? params.get('runner') || '' : '';
+  return {tab, runner, file, model, edit, diff, provider, window, groupBy, statsRunner};
 }
 
-export function editorSearch({tab = 'models', runner = 'dsh', provider = '', file = '', model = '', edit = '', diff = ''} = {}) {
+export function editorSearch({tab = 'models', runner = 'dsh', provider = '', file = '', model = '', edit = '', diff = '', window = '', groupBy = '', statsRunner = ''} = {}) {
   const params = new URLSearchParams();
   if (tab && tab !== 'models') params.set('tab', tab);
   if (tab === 'models') {
@@ -35,6 +38,17 @@ export function editorSearch({tab = 'models', runner = 'dsh', provider = '', fil
     if (runner && runner !== 'dsh') params.set('runner', runner);
     if (file) params.set('file', file);
     if (diff === '1') params.set('diff', '1');
+  }
+  // The Stats tab carries the two server-side controls, so a shared link opens
+  // the same window and grouping. The runner filter and search box are local
+  // and stay out of the URL.
+  if (tab === 'stats') {
+    if (window && window !== '24h') params.set('window', window);
+    if (groupBy && groupBy !== 'provider-model') params.set('groupBy', groupBy);
+    // The runner filter changes the aggregate on the server, so a shared link
+    // must carry it too. It is its own parameter: the preview runner defaults to
+    // dsh, which would otherwise leak into every stats link.
+    if (statsRunner) params.set('runner', statsRunner);
   }
   const encoded = params.toString();
   return encoded ? '?' + encoded : '';

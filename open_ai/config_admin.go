@@ -63,6 +63,9 @@ func (h *configHandler) serveAdmin(w http.ResponseWriter, r *http.Request) bool 
 		return true
 	case "/commandcode":
 		return h.serveCommandCode(w, r)
+	case "/stats":
+		h.serveStats(w, r)
+		return true
 	case "/quotas":
 		return h.serveQuotas(w, r, "")
 	case "/quotas/":

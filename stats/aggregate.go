@@ -1,0 +1,714 @@
+package stats
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Window names a dashboard look-back period.
+type Window string
+
+const (
+	Window1h  Window = "1h"
+	Window24h Window = "24h"
+	Window7d  Window = "7d"
+	Window30d Window = "30d"
+)
+
+// windows maps each name to its duration.
+var windows = map[Window]time.Duration{
+	Window1h:  time.Hour,
+	Window24h: 24 * time.Hour,
+	Window7d:  7 * 24 * time.Hour,
+	Window30d: 30 * 24 * time.Hour,
+}
+
+// ParseWindow validates a requested window, defaulting to 24h.
+func ParseWindow(value string) (Window, error) {
+	if strings.TrimSpace(value) == "" {
+		return Window24h, nil
+	}
+	window := Window(strings.ToLower(strings.TrimSpace(value)))
+	if _, ok := windows[window]; !ok {
+		return Window24h, errors.New(`unknown window; use "1h", "24h", "7d", or "30d"`)
+	}
+	return window, nil
+}
+
+// GroupBy names the dashboard's primary grouping.
+type GroupBy string
+
+const (
+	GroupByProviderModel GroupBy = "provider-model"
+	GroupByProvider      GroupBy = "provider"
+	GroupByAccount       GroupBy = "account"
+)
+
+// ParseGroupBy validates a grouping, defaulting to provider+model.
+func ParseGroupBy(value string) (GroupBy, error) {
+	if strings.TrimSpace(value) == "" {
+		return GroupByProviderModel, nil
+	}
+	group := GroupBy(strings.ToLower(strings.TrimSpace(value)))
+	switch group {
+	case GroupByProviderModel, GroupByProvider, GroupByAccount:
+		return group, nil
+	}
+	return GroupByProviderModel, errors.New(`unknown groupBy; use "provider-model", "provider", or "account"`)
+}
+
+// recentLimit is how many recent rounds the board carries.
+const recentLimit = 7
+
+// histogramBuckets is the width of every histogram the board returns.
+const histogramBuckets = 24
+
+// rateCeiling is the top of the rate histogram. Rates above it clamp, which is
+// acceptable: a round faster than 1023 tok/s is already at the top of the chart.
+const rateCeiling = 1024
+
+// Board is the dashboard payload: everything the Stats tab renders, already
+// aggregated. Raw events never leave the server.
+type Board struct {
+	Window  string `json:"window"`
+	GroupBy string `json:"groupBy"`
+	Runner  string `json:"runner,omitempty"`
+	Dir     string `json:"dir"`
+	ReadAt  string `json:"readAt"`
+	Files   int    `json:"files"`
+	Lines   int    `json:"lines"`
+	Skipped int    `json:"skipped"`
+
+	Totals   Totals        `json:"totals"`
+	Groups   []Group       `json:"groups"`
+	Accounts []AccountRow  `json:"accounts"`
+	Runners  []RunnerRow   `json:"runners"`
+	Recent   []RecentRound `json:"recent"`
+	// RunnerOptions lists every runner present in the window, ignoring the
+	// runner filter, so a filtered board can still offer the others.
+	RunnerOptions []string `json:"runnerOptions"`
+
+	Notes []string `json:"notes,omitempty"`
+}
+
+// Totals is the top KPI row.
+type Totals struct {
+	Rounds     int   `json:"rounds"`
+	Streaming  int   `json:"streaming"`
+	Tokens     int   `json:"tokens"`
+	DurationMs int64 `json:"durationMs"`
+	// Weighted is Σcount ÷ Σduration: the aggregate rate, not the mean of
+	// per-round rates.
+	Weighted float64 `json:"weighted"`
+	P50      float64 `json:"p50"`
+	P95      float64 `json:"p95"`
+	// FirstTokenP50/P95 are the wait before the first token, in milliseconds.
+	// Zero means nothing in the window measured it, which the UI shows as a dash
+	// rather than as a zero-second wait.
+	FirstTokenP50 float64 `json:"firstTokenP50"`
+	FirstTokenP95 float64 `json:"firstTokenP95"`
+}
+
+// Group is one provider section.
+type Group struct {
+	Provider   string  `json:"provider"`
+	Rounds     int     `json:"rounds"`
+	Tokens     int     `json:"tokens"`
+	DurationMs int64   `json:"durationMs"`
+	Weighted   float64 `json:"weighted"`
+	P50        float64 `json:"p50"`
+	P95        float64 `json:"p95"`
+	// FirstTokenP50/P95 are the first-token wait for this provider, in ms.
+	FirstTokenP50 float64    `json:"firstTokenP50"`
+	FirstTokenP95 float64    `json:"firstTokenP95"`
+	Rows          []ModelRow `json:"rows"`
+}
+
+// ModelRow is one model line inside its provider.
+type ModelRow struct {
+	Provider   string  `json:"provider"`
+	Model      string  `json:"model"`
+	Account    string  `json:"account,omitempty"`
+	Rounds     int     `json:"rounds"`
+	Streaming  int     `json:"streaming"`
+	Tokens     int     `json:"tokens"`
+	DurationMs int64   `json:"durationMs"`
+	Weighted   float64 `json:"weighted"`
+	P50        float64 `json:"p50"`
+	P95        float64 `json:"p95"`
+	// FirstTokenP50/P95 are the first-token wait in milliseconds; 0 means no
+	// round in this row measured it.
+	FirstTokenP50 float64  `json:"firstTokenP50"`
+	FirstTokenP95 float64  `json:"firstTokenP95"`
+	MedianWindow  float64  `json:"medianWindowSeconds"`
+	Accounts      []string `json:"accounts"`
+	Runners       []string `json:"runners"`
+	// Hourly is the token histogram over the window, oldest first.
+	Hourly []int `json:"hourly"`
+}
+
+// AccountRow is one credential's line in the By account table.
+type AccountRow struct {
+	Provider string  `json:"provider"`
+	Account  string  `json:"account"`
+	Rounds   int     `json:"rounds"`
+	Tokens   int     `json:"tokens"`
+	Weighted float64 `json:"weighted"`
+	P95      float64 `json:"p95"`
+}
+
+// RunnerRow is one agent runner's line in the By agent-runner block.
+type RunnerRow struct {
+	Runner   string  `json:"runner"`
+	Rounds   int     `json:"rounds"`
+	Tokens   int     `json:"tokens"`
+	Weighted float64 `json:"weighted"`
+}
+
+// RecentRound is one raw round for the Recent table.
+type RecentRound struct {
+	Provider    string  `json:"provider"`
+	Model       string  `json:"model"`
+	Account     string  `json:"account,omitempty"`
+	AgentRunner string  `json:"agent-runner,omitempty"`
+	SessionID   string  `json:"session-id,omitempty"`
+	Count       int     `json:"count"`
+	CountSource string  `json:"countSource,omitempty"`
+	FirstAt     string  `json:"firstAt"`
+	LastAt      string  `json:"lastAt"`
+	DurationMs  int64   `json:"durationMs"`
+	Rate        float64 `json:"rate"`
+	// FirstTokenMs is the wait before this round's first token; 0 for a buffered
+	// round, which has no first token.
+	FirstTokenMs int64 `json:"firstTokenMs"`
+}
+
+// AggregateOptions configures one aggregation pass.
+type AggregateOptions struct {
+	Dir     string
+	Window  Window
+	GroupBy GroupBy
+	Runner  string
+	// Now is injectable for tests; nil means time.Now.
+	Now func() time.Time
+}
+
+// Aggregate reads the day files that can contain the window and returns the
+// dashboard payload. Files outside the window are skipped by name, so a 1h
+// window does not read a month of history.
+func Aggregate(opts AggregateOptions) (Board, error) {
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	at := now()
+	window := opts.Window
+	if window == "" {
+		window = Window24h
+	}
+	span, ok := windows[window]
+	if !ok {
+		return Board{}, errors.New("unknown window " + string(window))
+	}
+	groupBy := opts.GroupBy
+	if groupBy == "" {
+		groupBy = GroupByProviderModel
+	}
+
+	expanded, err := expandPath(opts.Dir)
+	if err != nil {
+		return Board{}, err
+	}
+	board := Board{
+		Window:   string(window),
+		GroupBy:  string(groupBy),
+		Runner:   strings.TrimSpace(opts.Runner),
+		Dir:      expanded,
+		ReadAt:   at.Format(TimeLayout),
+		Groups:   []Group{},
+		Accounts: []AccountRow{},
+		Runners:  []RunnerRow{},
+		Recent:   []RecentRound{},
+	}
+
+	cutoff := at.Add(-span)
+	files, err := dayFiles(expanded, cutoff)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			board.Notes = append(board.Notes, "no stats directory yet; the first recorded round creates it")
+			return board, nil
+		}
+		return Board{}, err
+	}
+
+	acc := newAccumulator(groupBy, board.Runner, cutoff, at, span)
+	for _, path := range files {
+		board.Files++
+		readDayFile(path, acc, &board)
+	}
+	acc.finish(&board)
+	return board, nil
+}
+
+// dayFiles lists the stats files whose date can intersect [cutoff, now].
+func dayFiles(dir string, cutoff time.Time) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	// Events are filtered by their own timestamp below, so day-level pruning at
+	// the cut-off day is exact: an older file cannot hold an in-window round.
+	earliest := cutoff.Format(dayLayout)
+	var out []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "stats-") || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		day := strings.TrimSuffix(strings.TrimPrefix(name, "stats-"), ".jsonl")
+		if day < earliest {
+			continue
+		}
+		out = append(out, filepath.Join(dir, name))
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// readDayFile streams one file into the accumulator.
+func readDayFile(path string, acc *accumulator, board *Board) {
+	file, err := os.Open(path)
+	if err != nil {
+		board.Notes = append(board.Notes, "cannot read "+filepath.Base(path)+": "+err.Error())
+		return
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		board.Lines++
+		var event Event
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			board.Skipped++
+			continue
+		}
+		at, err := event.firstAtTime()
+		if err != nil {
+			board.Skipped++
+			continue
+		}
+		acc.add(event, at)
+	}
+	if err := scanner.Err(); err != nil {
+		board.Notes = append(board.Notes, "stopped reading "+filepath.Base(path)+": "+err.Error())
+	}
+}
+
+// aggregateKey identifies one primary row.
+type aggregateKey struct {
+	provider string
+	model    string
+	account  string
+}
+
+// bucket is one row's running totals.
+type bucket struct {
+	rounds     int
+	streaming  int
+	tokens     int
+	durationMs int64
+	rates      []int32
+	windows    []int64
+	// waits holds each round's first-token latency in ms. A round that did not
+	// measure one contributes nothing, so the percentile is over measured rounds
+	// only: a 0 from a buffered round would otherwise drag it to zero.
+	waits    []int64
+	accounts map[string]struct{}
+	runners  map[string]struct{}
+	hourly   []int
+}
+
+func newBucket() *bucket {
+	return &bucket{
+		accounts: map[string]struct{}{},
+		runners:  map[string]struct{}{},
+		hourly:   make([]int, histogramBuckets),
+	}
+}
+
+// add folds one event into the bucket. Rates are quantised because a sorted
+// []int32 is far cheaper than a sorted []float64 at dashboard volumes.
+func (b *bucket) add(event Event, hour int) {
+	b.rounds++
+	b.tokens += event.Token.Count
+	if event.Account != "" {
+		b.accounts[event.Account] = struct{}{}
+	}
+	if event.AgentRunner != "" {
+		b.runners[event.AgentRunner] = struct{}{}
+	}
+	if hour >= 0 && hour < len(b.hourly) {
+		b.hourly[hour] += event.Token.Count
+	}
+	if event.Token.DurationMs > 0 {
+		b.streaming++
+		b.durationMs += event.Token.DurationMs
+		b.rates = append(b.rates, clampRate(event.Rate()))
+	}
+	if event.Token.FirstTokenMs > 0 {
+		b.waits = append(b.waits, event.Token.FirstTokenMs)
+	}
+}
+
+// withWindow also keeps the raw window lengths, which only model rows show.
+func (b *bucket) withWindow(event Event) {
+	if event.Token.DurationMs > 0 {
+		b.windows = append(b.windows, event.Token.DurationMs)
+	}
+}
+
+// accumulator folds events into rows while reading.
+type accumulator struct {
+	groupBy GroupBy
+	runner  string
+	cutoff  time.Time
+	now     time.Time
+	span    time.Duration
+
+	runnerSeen map[string]struct{}
+
+	rows       map[aggregateKey]*bucket
+	rowKeys    []aggregateKey
+	accounts   map[aggregateKey]*bucket
+	accountKey []aggregateKey
+	runners    map[string]*bucket
+	runnerKeys []string
+	totals     *bucket
+	recent     []RecentRound
+}
+
+func newAccumulator(groupBy GroupBy, runner string, cutoff, now time.Time, span time.Duration) *accumulator {
+	return &accumulator{
+		groupBy:    groupBy,
+		runner:     runner,
+		cutoff:     cutoff,
+		now:        now,
+		span:       span,
+		runnerSeen: map[string]struct{}{},
+		rows:       map[aggregateKey]*bucket{},
+		accounts:   map[aggregateKey]*bucket{},
+		runners:    map[string]*bucket{},
+		totals:     newBucket(),
+	}
+}
+
+// add folds one event. Events outside the window and outside the runner filter
+// are dropped before any map lookup.
+func (a *accumulator) add(event Event, at time.Time) {
+	if at.Before(a.cutoff) || at.After(a.now.Add(time.Minute)) {
+		return
+	}
+	// The option list is collected before the filter: a board filtered to one
+	// runner must still be able to offer the others.
+	a.runnerSeen[event.AgentRunner] = struct{}{}
+	if a.runner != "" && event.AgentRunner != a.runner {
+		return
+	}
+	hour := a.hourIndex(at)
+	a.totals.add(event, hour)
+
+	key := a.keyFor(event)
+	row := a.rows[key]
+	if row == nil {
+		row = newBucket()
+		a.rows[key] = row
+		a.rowKeys = append(a.rowKeys, key)
+	}
+	row.add(event, hour)
+	if a.groupBy == GroupByProviderModel {
+		row.withWindow(event)
+	}
+
+	// The By account table answers "how is the multi-credential load spread".
+	// A provider with a single credential has no account to compare, so its
+	// rounds stay out of this section instead of forming an empty-name row.
+	if event.Account != "" {
+		accountKey := aggregateKey{provider: event.Provider, account: event.Account}
+		accountRow := a.accounts[accountKey]
+		if accountRow == nil {
+			accountRow = newBucket()
+			a.accounts[accountKey] = accountRow
+			a.accountKey = append(a.accountKey, accountKey)
+		}
+		accountRow.add(event, -1)
+	}
+
+	runnerRow := a.runners[event.AgentRunner]
+	if runnerRow == nil {
+		runnerRow = newBucket()
+		a.runners[event.AgentRunner] = runnerRow
+		a.runnerKeys = append(a.runnerKeys, event.AgentRunner)
+	}
+	runnerRow.add(event, -1)
+
+	a.pushRecent(event)
+}
+
+// hourIndex maps an instant onto the histogram, oldest first.
+func (a *accumulator) hourIndex(at time.Time) int {
+	step := a.span / histogramBuckets
+	if step <= 0 {
+		step = time.Hour
+	}
+	index := int(a.now.Sub(at) / step)
+	if index < 0 {
+		index = 0
+	}
+	if index >= histogramBuckets {
+		index = histogramBuckets - 1
+	}
+	return histogramBuckets - 1 - index
+}
+
+// pushRecent keeps the newest recentLimit rounds.
+func (a *accumulator) pushRecent(event Event) {
+	a.recent = append(a.recent, RecentRound{
+		Provider:     event.Provider,
+		Model:        event.Model,
+		Account:      event.Account,
+		AgentRunner:  event.AgentRunner,
+		SessionID:    event.SessionID,
+		Count:        event.Token.Count,
+		CountSource:  string(event.Token.CountSource),
+		FirstAt:      event.Token.FirstAt,
+		LastAt:       event.Token.LastAt,
+		DurationMs:   event.Token.DurationMs,
+		Rate:         event.Rate(),
+		FirstTokenMs: event.Token.FirstTokenMs,
+	})
+	if len(a.recent) > recentLimit*4 {
+		a.recent = a.recent[len(a.recent)-recentLimit:]
+	}
+}
+
+// keyFor resolves the primary grouping key.
+func (a *accumulator) keyFor(event Event) aggregateKey {
+	switch a.groupBy {
+	case GroupByProvider:
+		return aggregateKey{provider: event.Provider}
+	case GroupByAccount:
+		return aggregateKey{provider: event.Provider, account: event.Account}
+	default:
+		// One row per model: the accounts that served it are a column, not a
+		// row split, which is what the dashboard shows as chips.
+		return aggregateKey{provider: event.Provider, model: event.Model}
+	}
+}
+
+// finish converts the accumulator into the board's sections.
+func (a *accumulator) finish(board *Board) {
+	byProvider := map[string]int{}
+	providerRates := map[string][]int32{}
+	providerWaits := map[string][]int64{}
+	for _, key := range a.rowKeys {
+		row := a.rows[key]
+		index, exists := byProvider[key.provider]
+		if !exists {
+			index = len(board.Groups)
+			byProvider[key.provider] = index
+			board.Groups = append(board.Groups, Group{Provider: key.provider, Rows: []ModelRow{}})
+		}
+		group := &board.Groups[index]
+		group.Rounds += row.rounds
+		group.Tokens += row.tokens
+		group.DurationMs += row.durationMs
+		providerRates[key.provider] = append(providerRates[key.provider], row.rates...)
+		providerWaits[key.provider] = append(providerWaits[key.provider], row.waits...)
+		group.Rows = append(group.Rows, ModelRow{
+			Provider:      key.provider,
+			Model:         displayName(key),
+			Account:       key.account,
+			Rounds:        row.rounds,
+			Streaming:     row.streaming,
+			Tokens:        row.tokens,
+			DurationMs:    row.durationMs,
+			Weighted:      weighted(row.tokens, row.durationMs),
+			P50:           percentile(row.rates, 0.50),
+			P95:           percentile(row.rates, 0.95),
+			FirstTokenP50: latencyPercentile(row.waits, 0.50),
+			FirstTokenP95: latencyPercentile(row.waits, 0.95),
+			MedianWindow:  medianWindow(row.windows),
+			Accounts:      sortedKeys(row.accounts),
+			Runners:       sortedKeys(row.runners),
+			Hourly:        row.hourly,
+		})
+	}
+
+	sort.SliceStable(board.Groups, func(i, j int) bool {
+		return board.Groups[i].Tokens > board.Groups[j].Tokens
+	})
+	for index := range board.Groups {
+		group := &board.Groups[index]
+		group.Weighted = weighted(group.Tokens, group.DurationMs)
+		group.P50 = percentile(providerRates[group.Provider], 0.50)
+		group.P95 = percentile(providerRates[group.Provider], 0.95)
+		group.FirstTokenP50 = latencyPercentile(providerWaits[group.Provider], 0.50)
+		group.FirstTokenP95 = latencyPercentile(providerWaits[group.Provider], 0.95)
+		sort.SliceStable(group.Rows, func(i, j int) bool {
+			return group.Rows[i].Weighted > group.Rows[j].Weighted
+		})
+	}
+
+	for _, key := range a.accountKey {
+		row := a.accounts[key]
+		board.Accounts = append(board.Accounts, AccountRow{
+			Provider: key.provider,
+			Account:  key.account,
+			Rounds:   row.rounds,
+			Tokens:   row.tokens,
+			Weighted: weighted(row.tokens, row.durationMs),
+			P95:      percentile(row.rates, 0.95),
+		})
+	}
+	sort.SliceStable(board.Accounts, func(i, j int) bool {
+		return board.Accounts[i].Tokens > board.Accounts[j].Tokens
+	})
+
+	for _, name := range a.runnerKeys {
+		row := a.runners[name]
+		board.Runners = append(board.Runners, RunnerRow{
+			Runner:   name,
+			Rounds:   row.rounds,
+			Tokens:   row.tokens,
+			Weighted: weighted(row.tokens, row.durationMs),
+		})
+	}
+	sort.SliceStable(board.Runners, func(i, j int) bool {
+		return board.Runners[i].Rounds > board.Runners[j].Rounds
+	})
+
+	board.Totals = Totals{
+		Rounds:        a.totals.rounds,
+		Streaming:     a.totals.streaming,
+		Tokens:        a.totals.tokens,
+		DurationMs:    a.totals.durationMs,
+		Weighted:      weighted(a.totals.tokens, a.totals.durationMs),
+		P50:           percentile(a.totals.rates, 0.50),
+		P95:           percentile(a.totals.rates, 0.95),
+		FirstTokenP50: latencyPercentile(a.totals.waits, 0.50),
+		FirstTokenP95: latencyPercentile(a.totals.waits, 0.95),
+	}
+
+	if len(a.recent) > recentLimit {
+		a.recent = a.recent[len(a.recent)-recentLimit:]
+	}
+	sort.SliceStable(a.recent, func(i, j int) bool {
+		return a.recent[i].FirstAt > a.recent[j].FirstAt
+	})
+	if len(a.recent) > 0 {
+		board.Recent = append(board.Recent, a.recent...)
+	}
+	board.RunnerOptions = sortedKeys(a.runnerSeen)
+}
+
+// displayName is the row title: the model id for a model row, the account for
+// an account-grouped row, and the provider name for a provider-grouped one.
+func displayName(key aggregateKey) string {
+	if key.model != "" {
+		return key.model
+	}
+	if key.account != "" {
+		return "account: " + key.account
+	}
+	return key.provider
+}
+
+// clampRate quantises a rate into the histogram's range.
+func clampRate(rate float64) int32 {
+	if rate <= 0 {
+		return 0
+	}
+	if rate >= rateCeiling-1 {
+		return rateCeiling - 1
+	}
+	return int32(rate)
+}
+
+// weighted is Σcount ÷ Σduration in tokens per second.
+func weighted(tokens int, durationMs int64) float64 {
+	if durationMs <= 0 {
+		return 0
+	}
+	return float64(tokens) * 1000 / float64(durationMs)
+}
+
+// percentile reads a p-quantile from quantised rates.
+func percentile(rates []int32, p float64) float64 {
+	if len(rates) == 0 {
+		return 0
+	}
+	sorted := make([]int32, len(rates))
+	copy(sorted, rates)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	return float64(sorted[percentileIndex(len(sorted), p)])
+}
+
+// percentileIndex picks the sample at quantile p by nearest rank: floor(n*p),
+// clamped to the last element. Every percentile in this package uses it, so a
+// small sample reports p95 as its maximum rather than collapsing onto p50.
+func percentileIndex(n int, p float64) int {
+	if n <= 0 {
+		return 0
+	}
+	index := int(float64(n) * p)
+	if index >= n {
+		index = n - 1
+	}
+	if index < 0 {
+		index = 0
+	}
+	return index
+}
+
+// latencyPercentile reads a p-quantile from measured first-token waits, in ms.
+// An empty sample returns 0, which every caller treats as "not measured".
+func latencyPercentile(waits []int64, p float64) float64 {
+	if len(waits) == 0 {
+		return 0
+	}
+	sorted := make([]int64, len(waits))
+	copy(sorted, waits)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	return float64(sorted[percentileIndex(len(sorted), p)])
+}
+
+// medianWindow reads the median token window in seconds.
+func medianWindow(windows []int64) float64 {
+	if len(windows) == 0 {
+		return 0
+	}
+	sorted := make([]int64, len(windows))
+	copy(sorted, windows)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	return float64(sorted[len(sorted)/2]) / 1000
+}
+
+// sortedKeys renders a set as a sorted slice.
+func sortedKeys(values map[string]struct{}) []string {
+	out := make([]string, 0, len(values))
+	for value := range values {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}

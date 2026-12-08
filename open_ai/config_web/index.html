@@ -14,13 +14,59 @@
   </header>
   <p class="notice">Edits stay in this browser until saved. Saving does not restart the proxy or update DSH settings.</p>
   <nav aria-label="Editor sections">
-    <button data-tab="models" aria-pressed="true">Models</button><button data-tab="providers" aria-pressed="false">Providers</button><button data-tab="raw" aria-pressed="false">Raw JSON</button><button data-tab="preview" aria-pressed="false">Previews</button>
+    <button data-tab="models" aria-pressed="true">Models</button><button data-tab="providers" aria-pressed="false">Providers</button><button data-tab="stats" aria-pressed="false">Stats</button><button data-tab="raw" aria-pressed="false">Raw JSON</button><button data-tab="preview" aria-pressed="false">Previews</button>
   </nav>
   <main>
     <section id="structured" class="workspace"><aside><div class="list-tools"><input id="search" aria-label="Search entries" placeholder="Search entries…"><button id="add">+ Add</button></div><div id="entries"></div></aside><article><div id="form"></div><div id="json-editor" hidden></div></article></section>
     <section id="raw-panel" hidden><h2>Source JSON</h2><p>Repair invalid JSON or edit advanced fields here. No fields are normalized on save.</p><textarea id="raw" spellcheck="false" aria-label="Config JSON"></textarea></section>
     <section id="preview-panel" hidden><div class="actions"><h2 id="preview-title">DSH export</h2><button id="diff" hidden>Diff</button><button id="catalog-install" hidden>Create</button><button id="dsh-credentials-add" hidden>Add placeholders</button><button id="copy">Copy</button><button id="download">Download</button></div><nav aria-label="Preview runner"><button data-runner="dsh" aria-pressed="true">DSH</button><button data-runner="codex" aria-pressed="false">Codex</button><button data-runner="grok" aria-pressed="false">Grok</button></nav><label id="merge-native-wrap" hidden><input type="checkbox" id="merge-native"> Merge Native</label><nav id="preview-files" aria-label="Preview files" hidden></nav><p>Preview of the current draft, including unsaved changes. Copy or download it, or diff it and edit the on-disk side: the left pane is the preview, the right pane is the runner file, and Save writes the right pane back into that file.</p><p id="preview-target"></p><ul id="codex-config-warnings" hidden></ul><div id="dsh-credentials-banner" hidden><ul id="dsh-credentials-warnings"></ul></div><p id="preview-status" hidden></p><div id="pane-strip" hidden><div class="pane-labels"><p class="pane-label"><span class="pane-arrow">◀</span> Preview <span class="pane-note">generated from the config above · read-only</span></p><p class="pane-label"><span class="pane-arrow">▶</span> On disk <span class="pane-note" id="pane-target"></span></p></div><div class="actions" id="pane-actions"><button id="sync-reload">Reload file</button><button id="sync-save" class="primary" disabled>Save</button></div></div><div id="preview-diff" hidden></div><textarea id="disk-text" spellcheck="false" aria-label="On-disk file contents" hidden></textarea><pre id="preview-content"></pre></section>
     <section id="catalogs" hidden><div class="catalogs-head"><div><h2>Model catalogs</h2><p class="hint">What the configured runners and HTTP endpoints advertise, next to the routes this config serves. Runner caches are read locally; HTTP catalogs are queried only through Probe or Compare. Nothing is written until you save.</p></div><button id="catalog-refresh">Re-read all</button></div><div id="catalog-rows"></div></section>
+    <section id="stats-panel" hidden aria-labelledby="stats-title">
+      <div class="actions stats-head">
+        <h2 id="stats-title">Per-round token throughput</h2>
+        <button id="stats-refresh">Refresh</button>
+      </div>
+      <p class="hint stats-lede">One line per proxied round, aggregated from <span class="mono">~/.llm-proxy/stats/*.jsonl</span>. A round&rsquo;s rate is <span class="mono">count &divide; durationMs</span>; a model&rsquo;s tok/s is token-weighted over its streaming rounds, so a buffered round contributes tokens but no rate.</p>
+      <div class="stats-toolbar">
+        <div class="seg" id="stats-window" role="group" aria-label="Window"><button data-window="1h" aria-pressed="false">1h</button><button data-window="24h" aria-pressed="true">24h</button><button data-window="7d" aria-pressed="false">7d</button><button data-window="30d" aria-pressed="false">30d</button></div>
+        <select id="stats-group" aria-label="Group by"><option value="provider-model">provider + model</option><option value="provider">provider</option><option value="account">account</option></select>
+        <select id="stats-runner" aria-label="Agent runner"><option value="">all runners</option></select>
+        <input id="stats-search" aria-label="Filter models" placeholder="Filter model or account…">
+      </div>
+      <p id="stats-status" class="stats-status" role="status"></p>
+      <div id="stats-body">
+        <div class="stats-kpis">
+          <div class="stats-kpi"><p class="k">Rounds</p><p class="v" id="stats-rounds">0</p><p class="s" id="stats-rounds-note"></p></div>
+          <div class="stats-kpi"><p class="k">Output tokens</p><p class="v" id="stats-tokens">0</p><p class="s">usage-reported, latest value per round</p></div>
+          <div class="stats-kpi"><p class="k">Weighted tok/s</p><p class="v" id="stats-weighted">—</p><p class="s" id="stats-weighted-note"></p><p class="stats-kpi-extra"><span class="stats-ttft-key">first token</span> <span id="stats-firsttoken">—</span></p></div>
+          <div class="stats-kpi"><p class="k">Median round rate</p><p class="v" id="stats-p50">—</p><p class="s" id="stats-p50-note"></p></div>
+        </div>
+        <div id="stats-groups"></div>
+        <div class="stats-grid">
+          <div class="stats-card" id="stats-accounts-card">
+            <h3>By account</h3>
+            <p class="hint">Only providers with several credentials appear here.</p>
+            <div class="stats-tablewrap"><table><thead><tr><th>Provider</th><th>Account</th><th class="stats-num">Rounds</th><th class="stats-num">Tokens</th><th class="stats-num">tok/s</th><th class="stats-num">p95</th></tr></thead><tbody id="stats-accounts"></tbody></table></div>
+          </div>
+          <div class="stats-card">
+            <h3>By agent-runner</h3>
+            <p class="hint">From the request header <span class="mono">x-agent-runner</span>; missing means the client sent none.</p>
+            <div class="stats-pills" id="stats-runners"></div>
+          </div>
+        </div>
+        <div class="stats-card" id="stats-recent-card">
+          <h3>Recent rounds</h3>
+          <p class="hint">Newest first. <span class="mono">first token</span> is the wait before any token arrived; <span class="mono">durationMs</span> is the token window after it. A buffered round has neither and shows a dash.</p>
+          <div class="stats-tablewrap"><table><thead><tr><th>firstAt</th><th>lastAt</th><th class="stats-num">count</th><th class="stats-num">tok/s</th><th class="stats-num">first token</th><th class="stats-num">duration</th><th>account</th><th>runner</th><th>session</th><th>model</th></tr></thead><tbody id="stats-recent"></tbody></table></div>
+        </div>
+      </div>
+      <div class="stats-empty" id="stats-empty" hidden>
+        <h3>No rounds recorded yet</h3>
+        <p id="stats-empty-note"></p>
+        <p class="stats-empty-path" id="stats-empty-path"></p>
+        <div class="actions"><button id="stats-empty-refresh" data-stats-refresh>Refresh</button></div>
+      </div>
+    </section>
     <section class="diagnostics"><h2>Diagnostics <span id="diagnostic-count"></span></h2><ul id="diagnostics" aria-live="polite"></ul><p id="message" role="status"></p></section>
     <section id="compare-panel" hidden><p class="breadcrumb"><button id="compare-back">← Models</button><span aria-hidden="true">/</span><span id="compare-runner">Codex</span><span aria-hidden="true">/</span><span>generated config</span></p><div class="actions"><h2 id="compare-title">Codex catalog</h2><button id="compare-copy" disabled>Copy generated</button><button id="compare-reload">Reload</button><button id="compare-save" class="primary" disabled>Save</button></div><div id="compare-protocol-controls" hidden><label>Protocol <select id="compare-protocol"><option value="">Choose protocol…</option><option value="openai-responses">openai-responses</option><option value="anthropic-messages">anthropic-messages</option></select></label><p class="hint">Explicit target context, not inferred from existing models. This choice is kept only in this page.</p></div><p id="compare-description" class="hint">Both panes hold the complete model objects of one provider, in the order config.json writes them. The left pane proposes advertised metadata updates and appends missing routes; unlisted routes and curated aliases are kept. The right pane is that provider's models as this config has them on disk and is editable. Save writes the whole draft back to config.json with a backup, so a route you delete here is removed from the config.</p><p id="compare-note" class="hint" hidden></p><div class="files" id="compare-files"><div class="file-card"><span class="file-label">generated · read-only</span><code id="compare-left-name">generated</code></div><div class="file-card"><span class="file-label">on-disk · editable</span><code id="compare-right-name">config.json</code></div></div><p id="compare-status" hidden></p><div id="compare-diff" hidden></div><textarea id="compare-text" spellcheck="false" aria-label="On-disk routes for this provider, editable" hidden></textarea></section>
   </main>

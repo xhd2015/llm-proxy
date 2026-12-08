@@ -23,14 +23,24 @@ import (
 	"github.com/xhd2015/llm-proxy/pkgs/anthropicthinking"
 	"github.com/xhd2015/llm-proxy/pkgs/modelcatalog"
 	"github.com/xhd2015/llm-proxy/quota"
+	"github.com/xhd2015/llm-proxy/stats"
 )
 
 type proxyConfig struct {
 	Listen       string              `json:"listen"`
 	Log          string              `json:"log,omitempty"`
 	ModelListing *configModelListing `json:"modelListing,omitempty"`
-	Providers    []configProvider    `json:"providers"`
-	Models       []configModel       `json:"models"`
+	// Stats turns per-round token statistics on. A missing block means on: the
+	// dashboard is the only consumer, and cost is one bounded queue.
+	Stats     *configStats     `json:"stats,omitempty"`
+	Providers []configProvider `json:"providers"`
+	Models    []configModel    `json:"models"`
+}
+
+// configStats configures the stats jsonl sink.
+type configStats struct {
+	Enabled *bool  `json:"enabled,omitempty"`
+	Dir     string `json:"dir,omitempty"`
 }
 
 type configModelListing struct {
@@ -164,6 +174,9 @@ func inspectProxyConfigBytes(data []byte) (proxyConfig, []effectiveRoute, []conf
 
 func normalizeProxyConfig(config proxyConfig) proxyConfig {
 	config.Log = pathfmt.Expand(config.Log)
+	if config.Stats != nil {
+		config.Stats.Dir = pathfmt.Expand(config.Stats.Dir)
+	}
 	for i := range config.Providers {
 		config.Providers[i].Home = pathfmt.Expand(config.Providers[i].Home)
 		config.Providers[i].AuthFile = pathfmt.Expand(config.Providers[i].AuthFile)
@@ -668,11 +681,15 @@ func startConfigProxy(path string) error {
 	}
 	handler.configPath = path
 	handler.logPath = logPath
+	defer handler.closeStats()
 	go handler.refreshModelListingLoop(context.Background())
 	fmt.Printf("llm-proxy listening on http://%s\n", config.Listen)
 	fmt.Printf("Routes: %d models across %d providers\n", len(routes), len(config.Providers))
 	if logPath != "" {
 		fmt.Printf("Log: %s\n", logPath)
+	}
+	if handler.stats != nil {
+		fmt.Printf("Stats: %s\n", statsDirFor(config))
 	}
 	return http.ListenAndServe(config.Listen, handler)
 }
@@ -710,6 +727,9 @@ type configHandler struct {
 	// concurrent switches cannot interleave their writes or route swaps.
 	applyMu sync.Mutex
 
+	// stats records one event per round. Nil when stats are disabled.
+	stats *stats.Recorder
+
 	// commandCodePools backs GET /v1/accounts; one shared pool per provider.
 	commandCodePools []*commandcode.AccountPool
 	// quotaPools backs the OpenCode Go accounts in GET /v1/accounts.
@@ -730,6 +750,7 @@ func newConfigHandler(config proxyConfig, routes []effectiveRoute, logger *logut
 	}
 	h := &configHandler{
 		routes: make(map[string]effectiveHandlerRoute, len(routes)), models: routes, endpoint: endpoint,
+		stats:  openStatsRecorder(statsOptionsFor(config)),
 		config: config, logger: logger, status: seedListingStatus(config), warming: dynamicListing,
 		listingDone: listingDone, staleRoutes: map[string]staleRoute{}, modelOwners: map[string]string{},
 		providerRuns: map[string]*providerRefreshCall{}, lastDemand: map[string]time.Time{},
@@ -1054,7 +1075,7 @@ func buildProviderProtocolHandler(route effectiveRoute, endpoint string, logger 
 		if err != nil {
 			return nil, err
 		}
-		opts := commandcode.Options{Home: provider.Home, Version: provider.Version, BaseURL: provider.BaseURL, Endpoint: endpoint, Logger: logger, Pool: pool}
+		opts := commandcode.Options{Home: provider.Home, Version: provider.Version, BaseURL: provider.BaseURL, Endpoint: endpoint, Logger: logger, Pool: pool, OnAccount: setAccount}
 		if route.adjustUsageForDSH {
 			opts.AdjustUsageForDSH = map[string]bool{route.providerModelName: true}
 		}
@@ -1121,6 +1142,10 @@ func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// The instant the request reached the proxy, before the body is read and the
+	// route resolved. First-token latency is measured from here, because that is
+	// how long the client actually waited.
+	arrival := time.Now()
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "read request: "+err.Error(), http.StatusBadRequest)
@@ -1170,7 +1195,26 @@ func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 	r.Header.Set("Content-Length", fmt.Sprint(len(body)))
-	entry.handler.ServeHTTP(w, r)
+
+	// One round per client request. The round travels in the request context so
+	// a provider transport can still name the account while the body streams;
+	// the response writer wrapper turns token events into timestamps.
+	r, record := h.beginStats(r, entry.route, protocol, arrival)
+	defer record.finish()
+	// The sniffer must be finished before the round is recorded: a buffered JSON
+	// body has no trailing newline, so only the finish step sees its usage.
+	sniffed := stats.WrapResponseWriter(w, statsRound(record), statsForProtocol(protocol, r.URL.Path))
+	defer stats.FinishResponse(sniffed)
+	entry.handler.ServeHTTP(sniffed, r)
+}
+
+// statsRound exposes the record's round to the writer wrapper without letting
+// the wrapper wrap a nil round.
+func statsRound(record *statsRecord) *stats.Round {
+	if record == nil {
+		return nil
+	}
+	return record.round
 }
 
 // protocolAdapter names a bridge that lets clients speaking a different

@@ -123,6 +123,9 @@ func (s *EmbeddedServer) Close() error {
 	s.closeMu.Do(func() {
 		s.cancel()
 		s.wg.Wait()
+		// Flush the stats sink before the host goes away, so the last rounds of
+		// a stopped proxy are on disk.
+		s.handler.closeStats()
 		if s.closer != nil {
 			s.closed = s.closer.Close()
 		}

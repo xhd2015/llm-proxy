@@ -290,7 +290,7 @@ func newConfigWebHandlerWithNative(store *configWebStore, host string, native *n
 			return
 		}
 		switch r.URL.Path {
-		case "/api/validate", "/api/save", "/api/catalog", "/api/diff", "/api/sync", "/api/credentials", "/api/catalog-summary", "/api/catalog-compare", "/api/catalog-refresh", "/api/catalog-probe":
+		case "/api/validate", "/api/save", "/api/catalog", "/api/diff", "/api/sync", "/api/credentials", "/api/catalog-summary", "/api/catalog-compare", "/api/catalog-refresh", "/api/catalog-probe", "/api/stats":
 		default:
 			http.NotFound(w, r)
 			return
@@ -314,6 +314,8 @@ func newConfigWebHandlerWithNative(store *configWebStore, host string, native *n
 			Hash        string `json:"hash"`
 			Region      string `json:"region"`
 			DryRun      bool   `json:"dryRun"`
+			Window      string `json:"window"`
+			GroupBy     string `json:"groupBy"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, configWebMaxBytes*2))
 		decoder.DisallowUnknownFields()
@@ -323,6 +325,9 @@ func newConfigWebHandlerWithNative(store *configWebStore, host string, native *n
 		}
 		if decoder.Decode(new(any)) != io.EOF || len(draft.Text) > configWebMaxBytes {
 			http.Error(w, "invalid or oversized editor request", 400)
+			return
+		}
+		if handleConfigWebStats(w, r, store, draft.Window, draft.GroupBy, draft.Runner) {
 			return
 		}
 		if handleConfigWebCatalog(w, r, draft.Text, draft.Runner, draft.Provider, draft.Protocol) {
@@ -498,7 +503,7 @@ func codexCatalogTarget(targetPath, generated string) (state, content, note stri
 
 func configWebAssetAllowed(path string) bool {
 	switch path {
-	case "/", "/app.js", "/tree.mjs", "/url-state.mjs", "/model-run.mjs", "/editor-controls.mjs", "/confirm-modal.mjs", "/style.css", "/model.schema.json":
+	case "/", "/app.js", "/tree.mjs", "/url-state.mjs", "/model-run.mjs", "/editor-controls.mjs", "/confirm-modal.mjs", "/stats-view.mjs", "/stats-panel.mjs", "/style.css", "/model.schema.json":
 		return true
 	}
 	if !strings.HasPrefix(path, "/vs/") || strings.HasSuffix(path, "/") || strings.Contains(path, "..") || strings.Contains(path, `\`) {

@@ -110,6 +110,7 @@ func (t *quotaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
 			t.runtime.pool.Bind(sessionID, account.Name)
+			setAccount(req.Context(), account.Name)
 			response.Body = &releaseBody{ReadCloser: response.Body, release: func() { t.runtime.pool.Release(account.Name) }}
 			return response, nil
 		}

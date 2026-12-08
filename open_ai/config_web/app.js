@@ -3,11 +3,13 @@ import {bindOnDiskSave, jsonFoldingOptions, updateDiffOptions} from './editor-co
 import {modelGroups, filterModelGroups, modelTitle} from './tree.mjs';
 import {parseEditorURL, editorSearch, previewFileIndex} from './url-state.mjs';
 import {modelRunSummary, modelRunNotice} from './model-run.mjs';
+import {applyStatsState, openStatsPanel, setStatsChangeHandler, statsState} from './stats-panel.mjs';
 
 const $ = (id) => document.getElementById(id);
 const confirmations = createConfirmModal($('confirm-dialog'), {fallbackFocus: () => document.querySelector('nav button[aria-pressed=true]')});
 const confirmAction = confirmations.confirm;
 const initialUI = parseEditorURL(location.search);
+applyStatsState(initialUI);
 let text = '', saved = '', revision = '', tab = initialUI.tab, selected = 0, report = null;
 let previewRunner = initialUI.runner, previewFile = 0, previewFileName = initialUI.file;
 let editJSON = initialUI.edit === 'json';
@@ -48,7 +50,8 @@ function state() {
 function syncURL() {
   const file = tab === 'preview' ? (selectedPreviewFile()?.name || previewFileName) : '';
   const open = tab === 'models' ? openModelRoute() : null;
-  const search = editorSearch({tab, runner: tab === 'compare' ? compareRunner : previewRunner, provider: tab === 'compare' ? compareProvider : '', file, model: open?.name || '', edit: editJSON && tab === 'models' ? 'json' : '', diff: tab === 'preview' && syncOpen ? '1' : ''});
+  const stats = tab === 'stats' ? statsState() : null;
+  const search = editorSearch({tab, runner: tab === 'compare' ? compareRunner : previewRunner, provider: tab === 'compare' ? compareProvider : '', file, model: open?.name || '', edit: editJSON && tab === 'models' ? 'json' : '', diff: tab === 'preview' && syncOpen ? '1' : '', window: stats?.window || '', groupBy: stats?.groupBy || '', statsRunner: stats?.runner || ''});
   const next = location.pathname + search + location.hash;
   if (next !== location.pathname + location.search + location.hash) history.replaceState(null, '', next);
 }
@@ -1654,11 +1657,17 @@ function render() {
   document.querySelectorAll('[data-tab]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.tab===tab)));
   $('structured').hidden=!['models','providers'].includes(tab);
   $('raw-panel').hidden=tab!=='raw';$('preview-panel').hidden=tab!=='preview';
-  $('catalogs').hidden=tab!=='models';$('compare-panel').hidden=tab!=='compare';
+  $('catalogs').hidden=tab!=='models';$('compare-panel').hidden=tab!=='compare';$('stats-panel').hidden=tab!=='stats';
+  // The dashboard reports its own state and does not read the draft, so the
+  // config diagnostics stay out of its way.
+  document.querySelector('.diagnostics').hidden=tab==='stats';
   if(tab==='models'||tab==='providers'){const doc=parsed();renderList(doc);renderForm(doc);}
   if(tab==='raw')$('raw').value=text;
   if(tab==='models')renderCatalogs();
   if(tab==='compare')openComparePanel();
+  // The dashboard reads the running proxy's files; it never touches the draft,
+  // so switching to it asks for no confirmation.
+  if(tab==='stats'){setStatsChangeHandler(syncURL);openStatsPanel();}
 }
 document.querySelectorAll('[data-tab]').forEach(el=>el.onclick=async()=>{if(!(await mayDiscardFields())||!(await mayDiscardSync())||!(await mayDiscardCompare()))return;flushJSONToDraft();tab=el.dataset.tab;selected=0;selectedVariant=selectedProvider=-1;$('search').value='';render();state();validate();});
 $('add').onclick=async()=>{
