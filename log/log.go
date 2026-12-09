@@ -33,8 +33,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 )
 
@@ -707,11 +705,11 @@ func (w *rotatingWriter) cleanup(currentHour time.Time) {
 }
 
 func (w *rotatingWriter) lock() error {
-	return unix.Flock(int(w.lockFile.Fd()), unix.LOCK_EX)
+	return lockLogFile(w.lockFile)
 }
 
 func (w *rotatingWriter) unlock() {
-	_ = unix.Flock(int(w.lockFile.Fd()), unix.LOCK_UN)
+	unlockLogFile(w.lockFile)
 }
 
 func (w *rotatingWriter) Close() error {
