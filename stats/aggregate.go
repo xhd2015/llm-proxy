@@ -177,6 +177,7 @@ type RecentRound struct {
 	Model       string  `json:"model"`
 	Account     string  `json:"account,omitempty"`
 	AgentRunner string  `json:"agent-runner,omitempty"`
+	User        string  `json:"user,omitempty"`
 	SessionID   string  `json:"session-id,omitempty"`
 	Count       int     `json:"count"`
 	CountSource string  `json:"countSource,omitempty"`
@@ -487,6 +488,7 @@ func (a *accumulator) pushRecent(event Event) {
 		Model:        event.Model,
 		Account:      event.Account,
 		AgentRunner:  event.AgentRunner,
+		User:         event.User,
 		SessionID:    event.SessionID,
 		Count:        event.Token.Count,
 		CountSource:  string(event.Token.CountSource),

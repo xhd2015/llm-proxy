@@ -22,6 +22,7 @@ type Round struct {
 
 	mu          sync.Mutex
 	account     string
+	user        string
 	first       time.Time
 	last        time.Time
 	tokenEvents int
@@ -34,7 +35,7 @@ type Round struct {
 // NewRound starts a round. sessionID and agentRunner may be empty; the event
 // simply omits them.
 func NewRound(provider, model, agentRunner, sessionID string) *Round {
-	return NewRoundAt(provider, model, agentRunner, sessionID, time.Time{})
+	return NewRoundAt(provider, model, agentRunner, sessionID, "", time.Time{})
 }
 
 // NewRoundAt starts a round that remembers when the request arrived.
@@ -42,7 +43,7 @@ func NewRound(provider, model, agentRunner, sessionID string) *Round {
 // arrival is the instant the proxy accepted the request, which is earlier than
 // the moment the body has been read and routed. Passing the zero time means
 // "start counting now", which is right for a caller with no earlier point.
-func NewRoundAt(provider, model, agentRunner, sessionID string, arrival time.Time) *Round {
+func NewRoundAt(provider, model, agentRunner, sessionID, user string, arrival time.Time) *Round {
 	if arrival.IsZero() {
 		arrival = time.Now()
 	}
@@ -51,6 +52,7 @@ func NewRoundAt(provider, model, agentRunner, sessionID string, arrival time.Tim
 		model:       model,
 		agentRunner: agentRunner,
 		sessionID:   sessionID,
+		user:        user,
 		startedAt:   arrival,
 		now:         time.Now,
 	}
@@ -178,6 +180,7 @@ func (r *Round) Finish() (Event, bool) {
 		Model:       r.model,
 		Account:     r.account,
 		AgentRunner: r.agentRunner,
+		User:        r.user,
 		SessionID:   r.sessionID,
 		Token: Token{
 			Count:        count,

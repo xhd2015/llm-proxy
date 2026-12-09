@@ -372,7 +372,7 @@ func TestSnifferDropsOversizedBufferedBody(t *testing.T) {
 // built, so routing and body-reading time is included.
 func TestRoundRecordsFirstTokenLatency(t *testing.T) {
 	base := fixedNow(t)
-	round := NewRoundAt("p", "m", "", "", base)
+	round := NewRoundAt("p", "m", "", "", "", base)
 	// The clock advances 100ms per call: one call in NoteToken records the first
 	// token, so the wait is 100ms.
 	round.now = fixedClock(base, 100*time.Millisecond)
@@ -395,7 +395,7 @@ func TestRoundRecordsFirstTokenLatency(t *testing.T) {
 
 // A buffered round has no first token, so it reports 0 rather than a guess.
 func TestRoundBufferedHasNoFirstTokenLatency(t *testing.T) {
-	round := NewRoundAt("p", "m", "", "", fixedNow(t))
+	round := NewRoundAt("p", "m", "", "", "", fixedNow(t))
 	round.SetUsage(11)
 	round.NoteWrite()
 	event, ok := round.Finish()
@@ -411,7 +411,7 @@ func TestRoundBufferedHasNoFirstTokenLatency(t *testing.T) {
 // negative wait.
 func TestRoundFirstTokenLatencyNeverNegative(t *testing.T) {
 	base := fixedNow(t)
-	round := NewRoundAt("p", "m", "", "", base.Add(time.Second))
+	round := NewRoundAt("p", "m", "", "", "", base.Add(time.Second))
 	round.now = func() time.Time { return base }
 	round.markStreamed()
 	round.NoteToken()
@@ -428,7 +428,7 @@ func TestRoundFirstTokenLatencyNeverNegative(t *testing.T) {
 // would be indistinguishable from "not measured".
 func TestRoundFirstTokenLatencyRoundsUp(t *testing.T) {
 	base := fixedNow(t)
-	round := NewRoundAt("p", "m", "", "", base)
+	round := NewRoundAt("p", "m", "", "", "", base)
 	round.now = func() time.Time { return base.Add(300 * time.Microsecond) }
 	round.markStreamed()
 	round.NoteToken()

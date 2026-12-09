@@ -66,6 +66,10 @@ type Event struct {
 	Account string `json:"account,omitempty"`
 	// AgentRunner comes from the x-agent-runner request header.
 	AgentRunner string `json:"agent-runner,omitempty"`
+	// User is the identity the authenticating proxy put on the request, from
+	// X-Llm-Proxy-User. It is empty when the deployment authenticates nothing
+	// and when the request did not come from the local proxy.
+	User string `json:"user,omitempty"`
 	// SessionID comes from the request's session header, when it has one.
 	SessionID string `json:"session-id,omitempty"`
 	Token     Token  `json:"token"`

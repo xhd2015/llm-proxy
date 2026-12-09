@@ -197,18 +197,43 @@ func TestStatsAttributionPrefersTheProviderSessionHeader(t *testing.T) {
 	request.Header.Set("x-dsh-session-id", "dsh-session")
 	request.Header.Set("x-opencode-session", "opencode-session")
 
-	runner, session := statsAttribution(request, "x-opencode-session")
+	runner, session, _ := statsAttribution(request, "x-opencode-session")
 	if runner != "dsh" || session != "opencode-session" {
 		t.Fatalf("attribution = %q/%q, want the configured session header", runner, session)
 	}
 	// Without a configured header the first known source wins.
-	if _, session := statsAttribution(request, ""); session != "dsh-session" {
+	if _, session, _ := statsAttribution(request, ""); session != "dsh-session" {
 		t.Fatalf("fallback session = %q", session)
 	}
 	// A request with no headers attributes nothing rather than guessing.
 	empty := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	if runner, session := statsAttribution(empty, ""); runner != "" || session != "" {
+	if runner, session, user := statsAttribution(empty, ""); runner != "" || session != "" || user != "" {
 		t.Fatalf("empty request = %q/%q", runner, session)
+	}
+}
+
+// The identity on a round comes from the authenticating proxy in front of this
+// process, and only from this machine: the header is an assertion with no proof
+// of its own, so a remote client that sets it is ignored.
+func TestStatsAttributionReadsTheProxiedUserFromLoopbackOnly(t *testing.T) {
+	local := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	local.RemoteAddr = "127.0.0.1:5555"
+	local.Header.Set("X-Llm-Proxy-User", "alice")
+	if _, _, user := statsAttribution(local, ""); user != "alice" {
+		t.Fatalf("user = %q, want alice", user)
+	}
+
+	remote := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	remote.RemoteAddr = "10.0.0.7:5555"
+	remote.Header.Set("X-Llm-Proxy-User", "alice")
+	if _, _, user := statsAttribution(remote, ""); user != "" {
+		t.Fatalf("a remote request attributed user %q", user)
+	}
+
+	plain := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	plain.RemoteAddr = "127.0.0.1:5555"
+	if _, _, user := statsAttribution(plain, ""); user != "" {
+		t.Fatalf("user = %q, want empty", user)
 	}
 }
 

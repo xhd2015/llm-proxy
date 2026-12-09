@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -74,19 +75,56 @@ func statsForProtocol(protocol, requestPath string) stats.Protocol {
 // the provider's configured session header wins, because that is the id the
 // upstream conversation is actually keyed by; otherwise the first known
 // session header is used.
-func statsAttribution(r *http.Request, sessionHeader string) (agentRunner, sessionID string) {
+func statsAttribution(r *http.Request, sessionHeader string) (agentRunner, sessionID, user string) {
 	agentRunner = strings.TrimSpace(r.Header.Get("x-agent-runner"))
+	user = attributedUser(r)
+	sessionID = ""
 	if sessionHeader != "" {
 		if value := strings.TrimSpace(r.Header.Get(sessionHeader)); value != "" {
-			return agentRunner, value
+			return agentRunner, value, user
 		}
 	}
 	for _, name := range defaultSessionHeaderSources {
 		if value := strings.TrimSpace(r.Header.Get(name)); value != "" {
-			return agentRunner, value
+			return agentRunner, value, user
 		}
 	}
-	return agentRunner, ""
+	return agentRunner, "", user
+}
+
+// proxiedUserHeader names the identity an authenticating proxy put on the
+// request. llm-proxy does not authenticate clients itself: a mapping in front of
+// it verifies the token and states who the caller is.
+const proxiedUserHeader = "X-Llm-Proxy-User"
+
+// attributedUser reads that identity, and only from this machine.
+//
+// The header is an assertion with no proof of its own, so it is believed exactly
+// where the asserting proxy lives: a request from loopback. A remote client that
+// sets it is ignored rather than trusted -- otherwise every caller could invent
+// a user for the dashboard. The consequence of a wrong value is attribution, not
+// access: whether a request may proceed is decided by the proxy, not here.
+func attributedUser(r *http.Request) string {
+	if !isLoopbackRemote(r.RemoteAddr) {
+		return ""
+	}
+	return strings.TrimSpace(r.Header.Get(proxiedUserHeader))
+}
+
+// isLoopbackRemote reports whether a request came from this machine.
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	if host == "" {
+		return false
+	}
+	if host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // statsRecord is one in-flight round: the recorder, the round, and the closing
@@ -103,11 +141,11 @@ func (h *configHandler) beginStats(r *http.Request, route effectiveRoute, protoc
 	if h.stats == nil {
 		return r, nil
 	}
-	agentRunner, sessionID := statsAttribution(r, route.provider.SessionHeader)
+	agentRunner, sessionID, user := statsAttribution(r, route.provider.SessionHeader)
 	// arrival is when the request reached ServeHTTP, before the body was read
 	// and the route resolved: the first-token latency must include that work,
 	// because the client waited through it.
-	round := stats.NewRoundAt(route.provider.Name, route.clientModelName, agentRunner, sessionID, arrival)
+	round := stats.NewRoundAt(route.provider.Name, route.clientModelName, agentRunner, sessionID, user, arrival)
 	ctx := stats.WithRound(r.Context(), round)
 	return r.WithContext(ctx), &statsRecord{recorder: h.stats, round: round}
 }
