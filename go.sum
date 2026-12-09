@@ -2,8 +2,8 @@ github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aN
 github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
 github.com/pelletier/go-toml/v2 v2.2.4 h1:mye9XuhQ6gvn5h28+VilKrrPoQVanw5PMw/TB0t5Ec4=
 github.com/pelletier/go-toml/v2 v2.2.4/go.mod h1:2gIqNv+qfxSVS7cM2xJQKtLSTLUE9V8t9Stt+h56mCY=
-github.com/xhd2015/agent-pro v0.0.274 h1:H1ZvN3f4SFd0efC+ED3StI1GY6dmhesihkax8E0MukQ=
-github.com/xhd2015/agent-pro v0.0.274/go.mod h1:sM1QBCZf+mnCet/QnQB3mhWS/+LR2AkbwzSmGVmrgAg=
+github.com/xhd2015/agent-pro v0.0.284 h1:lJQyz4y+GxDFiZHdTgzAWR11NQ6aZQv8z2r8EbYqm5c=
+github.com/xhd2015/agent-pro v0.0.284/go.mod h1:2iUgmeT6AyXO1pEKFLe75d4W4G6Dz4lOdL/2B8bvUFc=
 github.com/xhd2015/dot-pkgs/go-pkgs v0.0.224 h1:hdIdRnuS1swCSgzmqB2LffKf4wLgrcUW2YWLJH+SX/g=
 github.com/xhd2015/dot-pkgs/go-pkgs v0.0.224/go.mod h1:iS6oppnsvK1YjNTQGJpQwllDW5uMPP2I571DK/3hBHM=
 github.com/xhd2015/less-gen v0.0.19 h1:JllrPhx3HzN+f2AB6cTvW9aRCpvuODJFx7affpa0zQY=
