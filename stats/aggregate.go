@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -90,11 +91,48 @@ type Board struct {
 	Accounts []AccountRow  `json:"accounts"`
 	Runners  []RunnerRow   `json:"runners"`
 	Recent   []RecentRound `json:"recent"`
+	// Series is the window as a fixed number of equal time buckets, oldest
+	// first, empty buckets included. It is what the dashboard's timeline draws.
+	// Only a provider+model board carries one: the other groupings do not have
+	// a single line to plot.
+	Series        []Bucket `json:"series,omitempty"`
+	BucketSeconds int      `json:"bucketSeconds,omitempty"`
 	// RunnerOptions lists every runner present in the window, ignoring the
 	// runner filter, so a filtered board can still offer the others.
 	RunnerOptions []string `json:"runnerOptions"`
 
 	Notes []string `json:"notes,omitempty"`
+}
+
+// Bucket is one slot of Board.Series.
+//
+// A bucket is not a Group: it describes the whole window's traffic inside one
+// slice of time, so its rate can be compared with its neighbours'. An empty
+// bucket is present with zero totals rather than absent, because a gap in the
+// data and a gap in the timeline are different claims: nothing was recorded
+// between 01:10 and 03:00, which is not the same as a slow two hours. A
+// renderer draws the break from the zeros.
+type Bucket struct {
+	// At is the bucket's start instant, in TimeLayout.
+	At     string `json:"at"`
+	Rounds int    `json:"rounds"`
+	Tokens int    `json:"tokens"`
+	// Partial marks a bucket that does not cover its full width, because the
+	// window begins or ends inside it. Its totals are real but incomplete, so a
+	// dip at the edge of a chart is the window cutting the bucket, not a drop in
+	// traffic. Nothing is dropped to keep the bucket count round: a fixed count
+	// would silently discard the rounds in those two partial buckets.
+	Partial bool `json:"partial,omitempty"`
+	// DurationMs is the summed token windows of the streaming rounds; a
+	// buffered round contributes tokens but no duration, exactly as it does in
+	// a group's rate.
+	DurationMs int64   `json:"durationMs"`
+	Weighted   float64 `json:"weighted"`
+	P50Rate    float64 `json:"p50Rate"`
+	// FirstTokenP50/P95 are the measured waits in this bucket, in ms; 0 means
+	// no round in the bucket measured one.
+	FirstTokenP50 float64 `json:"firstTokenP50"`
+	FirstTokenP95 float64 `json:"firstTokenP95"`
 }
 
 // Totals is the top KPI row.
@@ -396,10 +434,17 @@ type accumulator struct {
 	runnerKeys []string
 	totals     *bucket
 	recent     []RecentRound
+
+	// series is the timeline: one bucket per time slot across the window, sized
+	// up front so an empty slot costs an allocation and nothing else. Nil when
+	// the grouping has no single line to plot.
+	series       []*bucket
+	bucketSize   time.Duration
+	seriesStart  time.Time
 }
 
 func newAccumulator(groupBy GroupBy, runner string, cutoff, now time.Time, span time.Duration) *accumulator {
-	return &accumulator{
+	a := &accumulator{
 		groupBy:    groupBy,
 		runner:     runner,
 		cutoff:     cutoff,
@@ -410,6 +455,70 @@ func newAccumulator(groupBy GroupBy, runner string, cutoff, now time.Time, span 
 		accounts:   map[aggregateKey]*bucket{},
 		runners:    map[string]*bucket{},
 		totals:     newBucket(),
+	}
+	if groupBy == GroupByProviderModel {
+		a.bucketSize, a.seriesStart, a.series = newSeries(now, cutoff, span)
+	}
+	return a
+}
+
+// newSeries sizes the timeline for a window.
+//
+// Bucket starts align to the bucket size on the wall clock (a 10-minute series
+// begins at :00, :10, :20), so every board — in any process, at any moment —
+// agrees on the boundaries and two windows line up when compared.
+//
+// The first bucket starts at or before the cutoff and the last one ends at or
+// after now, so no in-window round falls outside the series. That makes the
+// count depend on where now sits inside its bucket: a 24h window is 144
+// buckets when now lands on a boundary and 145 when it does not. The extra one
+// is a real partially-elapsed bucket, not padding.
+func newSeries(now, cutoff time.Time, span time.Duration) (time.Duration, time.Time, []*bucket) {
+	size := bucketSizeFor(span)
+	start := cutoff.Truncate(size)
+	count := int(math.Ceil(float64(now.Sub(start)) / float64(size)))
+	if count < 1 {
+		count = 1
+	}
+	slots := make([]*bucket, count)
+	for i := range slots {
+		slots[i] = newBucket()
+	}
+	return size, start, slots
+}
+
+// bucketIndex maps an instant onto its timeline slot, or -1 when it falls
+// outside the series. Events are already filtered to the window, so -1 only
+// happens for an instant inside the window but before the first aligned
+// boundary; those rounds fold into the oldest bucket rather than vanish.
+func (a *accumulator) bucketIndex(at time.Time) int {
+	if a.series == nil {
+		return -1
+	}
+	index := int(at.Sub(a.seriesStart) / a.bucketSize)
+	if index < 0 {
+		return 0
+	}
+	if index >= len(a.series) {
+		return len(a.series) - 1
+	}
+	return index
+}
+
+// bucketSizeFor maps a window onto a bucket width. Two constraints meet here:
+// a bucket must be wide enough to hold several rounds (a 1-minute bucket at
+// low traffic is mostly zeros), and narrow enough that the series stays under
+// seriesBuckets points.
+func bucketSizeFor(span time.Duration) time.Duration {
+	switch {
+	case span <= time.Hour:
+		return time.Minute
+	case span <= 24*time.Hour:
+		return 10 * time.Minute
+	case span <= 7*24*time.Hour:
+		return time.Hour
+	default:
+		return 4 * time.Hour
 	}
 }
 
@@ -427,6 +536,12 @@ func (a *accumulator) add(event Event, at time.Time) {
 	}
 	hour := a.hourIndex(at)
 	a.totals.add(event, hour)
+
+	// The timeline is filtered like the totals: a runner-filtered board draws
+	// only that runner's rounds, so the line and the KPI agree.
+	if index := a.bucketIndex(at); index >= 0 {
+		a.series[index].add(event, -1)
+	}
 
 	key := a.keyFor(event)
 	row := a.rows[key]
@@ -609,6 +724,30 @@ func (a *accumulator) finish(board *Board) {
 		P95:           percentile(a.totals.rates, 0.95),
 		FirstTokenP50: latencyPercentile(a.totals.waits, 0.50),
 		FirstTokenP95: latencyPercentile(a.totals.waits, 0.95),
+	}
+
+	// The timeline is emitted last but describes the same rounds as Totals, so
+	// summing every bucket must reproduce them. Empty slots stay in the slice:
+	// the renderer breaks the line there instead of drawing a false zero.
+	if a.series != nil {
+		board.BucketSeconds = int(a.bucketSize / time.Second)
+		board.Series = make([]Bucket, len(a.series))
+		for index, slot := range a.series {
+			start := a.seriesStart.Add(time.Duration(index) * a.bucketSize)
+			board.Series[index] = Bucket{
+				At:            start.Format(TimeLayout),
+				Rounds:        slot.rounds,
+				Tokens:        slot.tokens,
+				// The first and last slots can begin before the cutoff or end
+				// after now, so they hold fewer rounds than their width allows.
+				Partial:       start.Before(a.cutoff) || start.Add(a.bucketSize).After(a.now),
+				DurationMs:    slot.durationMs,
+				Weighted:      weighted(slot.tokens, slot.durationMs),
+				P50Rate:       percentile(slot.rates, 0.50),
+				FirstTokenP50: latencyPercentile(slot.waits, 0.50),
+				FirstTokenP95: latencyPercentile(slot.waits, 0.95),
+			}
+		}
 	}
 
 	if len(a.recent) > recentLimit {

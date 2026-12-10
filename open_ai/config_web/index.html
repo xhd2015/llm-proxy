@@ -4,12 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>llm-proxy · Config editor</title>
-  <link rel="stylesheet" href="/style.css">
-  <script type="module" src="/app.js"></script>
+  <!-- Relative, so one copy of these assets serves both mount points: "/" for
+       `llm-proxy web` and "/web/" for a running proxy. A stats-mode page at
+       /web/stats resolves them against /web/ as well. -->
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
 </head>
 <body>
   <header>
-    <div><p class="eyebrow">LLM-PROXY / LOCAL WORKSPACE</p><h1>Config editor</h1><p id="path">Connecting…</p></div>
+    <div><p class="eyebrow">LLM-PROXY / LOCAL WORKSPACE</p><h1 id="page-title">Config editor</h1><p id="path">Connecting…</p></div>
     <div class="actions"><span id="status" role="status">Loading</span><button id="reload">Reload</button><button id="validate">Validate</button><button id="save" class="primary" disabled>Save config</button></div>
   </header>
   <p class="notice">Edits stay in this browser until saved. Saving does not restart the proxy or update DSH settings.</p>
@@ -40,6 +43,33 @@
           <div class="stats-kpi"><p class="k">Output tokens</p><p class="v" id="stats-tokens">0</p><p class="s">usage-reported, latest value per round</p></div>
           <div class="stats-kpi"><p class="k">Weighted tok/s</p><p class="v" id="stats-weighted">—</p><p class="s" id="stats-weighted-note"></p><p class="stats-kpi-extra"><span class="stats-ttft-key">first token</span> <span id="stats-firsttoken">—</span></p></div>
           <div class="stats-kpi"><p class="k">Median round rate</p><p class="v" id="stats-p50">—</p><p class="s" id="stats-p50-note"></p></div>
+        </div>
+        <div class="stats-card stats-timeline" id="stats-timeline-card" hidden>
+          <div class="stats-timeline-head">
+            <h3>Timeline</h3>
+            <p class="hint" id="stats-timeline-hint"></p>
+          </div>
+          <ul class="stats-timeline-legend">
+            <li><span class="tl-swatch line" style="background:#0969da"></span>tok/s aggregate</li>
+            <li><span class="tl-swatch line" style="background:#79b8ff"></span>tok/s p50 per round</li>
+            <li><span class="tl-swatch bar" style="background:#cfe3f7"></span>ktok per bucket</li>
+            <li><span class="tl-swatch line" style="background:#cf222e"></span>TTFT p50</li>
+            <li><span class="tl-swatch line" style="background:#d4a72c"></span>TTFT p95</li>
+            <li><span class="tl-swatch bar" style="background:#7fae7f"></span>rounds per bucket</li>
+            <li><span class="tl-swatch peak"></span>reading above the axis</li>
+          </ul>
+          <div class="stats-timeline-panel">
+            <p class="tl-title">Throughput <span class="tl-unit">tok/s · lines = rate, bars = volume</span></p>
+            <div class="tl-plot" id="stats-timeline-rate"></div>
+          </div>
+          <div class="stats-timeline-panel">
+            <p class="tl-title">Latency to first token <span class="tl-unit">seconds · p50 solid, p95 amber</span></p>
+            <div class="tl-plot" id="stats-timeline-ttft"></div>
+          </div>
+          <div class="stats-timeline-panel">
+            <p class="tl-title">Round volume <span class="tl-unit">rounds per bucket</span></p>
+            <div class="tl-plot" id="stats-timeline-rounds"></div>
+          </div>
         </div>
         <div id="stats-groups"></div>
         <div class="stats-grid">

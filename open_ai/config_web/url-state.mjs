@@ -7,7 +7,23 @@ export const compareRunners = ['codex', 'grok', 'commandcode'];
 export function parseEditorURL(search) {
   const query = String(search || '');
   const params = new URLSearchParams(query.startsWith('?') ? query.slice(1) : query);
-  const tab = editorTabs.includes(params.get('tab')) ? params.get('tab') : 'models';
+  return parseEditorParams(params, editorTabs.includes(params.get('tab')) ? params.get('tab') : 'models');
+}
+
+/**
+ * parseStatsURL reads the controls of the read-only board.
+ *
+ * The board is one page with one tab, so it never has to infer a tab from the
+ * URL — and inferring one first would throw its window and grouping away,
+ * because the editor only keeps those for tab=stats.
+ */
+export function parseStatsURL(search) {
+  const query = String(search || '');
+  const params = new URLSearchParams(query.startsWith('?') ? query.slice(1) : query);
+  return parseEditorParams(params, 'stats');
+}
+
+function parseEditorParams(params, tab) {
   const runners = tab === 'compare' ? compareRunners : editorRunners;
   const runner = runners.includes(params.get('runner')) ? params.get('runner') : runners[0];
   const file = params.get('file') || '';

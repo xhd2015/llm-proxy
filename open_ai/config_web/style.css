@@ -234,3 +234,42 @@ fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 16px; m
   .stats-toolbar select, .stats-toolbar .seg, #stats-search { flex: 1 1 100%; }
   .stats-toolbar .seg button { flex: 1; }
 }
+
+/* Timeline: the window as a fixed cadence of buckets. The viewBox is measured,
+   so one markup serves a phone and a desk; nothing here sets a pixel width. */
+.stats-timeline { margin: 0 0 14px; }
+.stats-timeline-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 10px; }
+.stats-timeline-head h3 { margin: 0; }
+.stats-timeline-head .hint { margin: 0; max-width: 82ch; font-size: 11px; }
+.stats-timeline-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 12px; padding: 0; font-size: 11px; color: var(--muted); }
+.stats-timeline-legend li { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.tl-swatch { display: inline-block; flex-shrink: 0; }
+.tl-swatch.line { width: 12px; height: 3px; border-radius: 2px; }
+.tl-swatch.bar { width: 9px; height: 9px; border-radius: 2px; }
+.tl-swatch.peak { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-bottom: 6px solid var(--faint); }
+.stats-timeline-panel { margin: 0 0 12px; }
+.stats-timeline-panel:last-child { margin-bottom: 0; }
+.tl-title { margin: 0 0 2px; font-size: 12px; font-weight: 650; color: var(--text); }
+.tl-unit { font-size: 10.5px; font-weight: 400; color: var(--faint); margin-left: 4px; }
+.tl-plot { width: 100%; min-width: 0; }
+.tl-plot svg { display: block; width: 100%; height: auto; overflow: visible; }
+.tl-empty { margin: 0; font-size: 12px; color: var(--faint); padding: 8px 0; }
+
+@media (max-width: 560px) {
+  .stats-timeline-legend { gap: 3px 10px; font-size: 10.5px; }
+  .stats-timeline-panel { margin-bottom: 10px; }
+}
+
+/* Read-only stats board: the same document with the editor's chrome removed.
+   Nothing is hidden by scripting, so the shell is correct before app.js runs
+   and a reader without JavaScript still sees the page's purpose. */
+.stats-mode nav,
+.stats-mode .notice,
+.stats-mode #status,
+.stats-mode #validate,
+.stats-mode #save,
+.stats-mode #reload { display: none; }
+.stats-mode header h1::after { content: " \00b7 stats"; color: var(--faint); font-weight: 400; letter-spacing: 0; }
+.stats-mode body { max-width: 1180px; }
+.stats-mode .stats-toolbar .seg { display: inline-flex; }
+.stats-mode .stats-head { margin-bottom: 2px; }

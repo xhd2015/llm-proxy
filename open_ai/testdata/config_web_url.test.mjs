@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {parseEditorURL, editorSearch, previewFileIndex} from '../config_web/url-state.mjs';
+import {parseEditorURL, parseStatsURL, editorSearch, previewFileIndex} from '../config_web/url-state.mjs';
 
 test('round-trips preview + runner + file', () => {
   const search = editorSearch({tab: 'preview', runner: 'codex', file: 'llm-proxy-codex.json'});
@@ -101,4 +101,22 @@ test('stats tab carries the window and grouping it reads', () => {
 test('stats controls are dropped on other tabs', () => {
   assert.deepEqual(parseEditorURL('?window=7d&groupBy=account'), {tab: 'models', runner: 'dsh', file: '', model: '', edit: '', diff: '', provider: '', window: '', groupBy: '', statsRunner: ''});
   assert.equal(editorSearch({tab: 'models', window: '7d', groupBy: 'account'}), '');
+});
+
+test('parseStatsURL keeps the board controls without a tab parameter', () => {
+  // The read-only board has no tabs, so its links carry no tab. Reading them as
+  // an editor URL would default to "models" and discard window/groupBy.
+  const state = parseStatsURL('?window=1h&groupBy=account&runner=dsh');
+  assert.equal(state.tab, 'stats');
+  assert.equal(state.window, '1h');
+  assert.equal(state.groupBy, 'account');
+  assert.equal(state.statsRunner, 'dsh');
+});
+
+test('parseStatsURL defaults the controls rather than inventing them', () => {
+  const state = parseStatsURL('');
+  assert.equal(state.tab, 'stats');
+  assert.equal(state.window, '');
+  assert.equal(state.groupBy, '');
+  assert.equal(state.statsRunner, '');
 });

@@ -1,15 +1,31 @@
 import {createConfirmModal} from './confirm-modal.mjs';
 import {bindOnDiskSave, jsonFoldingOptions, updateDiffOptions} from './editor-controls.mjs';
 import {modelGroups, filterModelGroups, modelTitle} from './tree.mjs';
-import {parseEditorURL, editorSearch, previewFileIndex} from './url-state.mjs';
+import {parseEditorURL, parseStatsURL, editorSearch, previewFileIndex} from './url-state.mjs';
 import {modelRunSummary, modelRunNotice} from './model-run.mjs';
-import {applyStatsState, openStatsPanel, setStatsChangeHandler, statsState} from './stats-panel.mjs';
+import {applyStatsState, openStatsPanel, redrawStatsTimeline, setStatsChangeHandler, statsState} from './stats-panel.mjs';
+import {webPath} from './asset-base.mjs';
 
 const $ = (id) => document.getElementById(id);
 const confirmations = createConfirmModal($('confirm-dialog'), {fallbackFocus: () => document.querySelector('nav button[aria-pressed=true]')});
 const confirmAction = confirmations.confirm;
-const initialUI = parseEditorURL(location.search);
+// The same document serves the editor and the read-only stats board. The
+// server marks the board with data-mode="stats"; everything below treats that
+// as "no draft, no Save, no Monaco" rather than as a second application.
+const statsMode = document.body.dataset.mode === 'stats';
+// The board parses its own URL: the editor only keeps window/groupBy for
+// tab=stats, so reading it as an editor page would discard them.
+const initialUI = statsMode ? parseStatsURL(location.search) : parseEditorURL(location.search);
 applyStatsState(initialUI);
+if (statsMode) {
+  document.documentElement.classList.add('stats-mode');
+  // A read-only board is not a config editor, and it never reads /api/config,
+  // so the editor's "Connecting…" placeholder would never be replaced. Set
+  // both lines from what this page is and where its data comes from.
+  document.title = 'llm-proxy · Stats';
+  $('page-title').textContent = 'Stats';
+  $('path').textContent = 'Read-only · per-round token statistics';
+}
 let text = '', saved = '', revision = '', tab = initialUI.tab, selected = 0, report = null;
 let previewRunner = initialUI.runner, previewFile = 0, previewFileName = initialUI.file;
 let editJSON = initialUI.edit === 'json';
@@ -47,7 +63,34 @@ function state() {
   document.querySelector('nav').inert = busy;
   syncURL();
 }
+// The timeline's viewBox is built from the host's measured width, and the Stats
+// tab is hidden until it is opened, so a resize has to redraw it. One observer
+// for the whole page: the panels all change width together.
+let timelineResize, timelineResizeTimer;
+if (typeof ResizeObserver === 'function') {
+  timelineResize = new ResizeObserver(() => {
+    clearTimeout(timelineResizeTimer);
+    timelineResizeTimer = setTimeout(() => { if (tab === 'stats') redrawStatsTimeline(); }, 80);
+  });
+}
+function observeTimeline() {
+  const card = $('stats-timeline-card');
+  if (card && timelineResize) timelineResize.observe(card);
+}
 function syncURL() {
+  if (statsMode) {
+    // The board is one document with three server-side controls; writing an
+    // editor tab into the URL would misdescribe the page.
+    const current = statsState();
+    const params = new URLSearchParams();
+    if (current.window && current.window !== '24h') params.set('window', current.window);
+    if (current.groupBy && current.groupBy !== 'provider-model') params.set('groupBy', current.groupBy);
+    if (current.runner) params.set('runner', current.runner);
+    const encoded = params.toString();
+    const next = location.pathname + (encoded ? '?' + encoded : '');
+    if (next !== location.pathname + location.search) history.replaceState(null, '', next);
+    return;
+  }
   const file = tab === 'preview' ? (selectedPreviewFile()?.name || previewFileName) : '';
   const open = tab === 'models' ? openModelRoute() : null;
   const stats = tab === 'stats' ? statsState() : null;
@@ -56,7 +99,7 @@ function syncURL() {
   if (next !== location.pathname + location.search + location.hash) history.replaceState(null, '', next);
 }
 async function api(path, body) {
-  const response = await fetch(`/api/${path}`, {
+  const response = await fetch(webPath(`api/${path}`), {
     method: body === undefined ? 'GET' : 'POST',
     headers: body === undefined ? {} : {'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -260,17 +303,21 @@ function loadMonaco() {
   if (!monacoLoad) {
     window.MonacoEnvironment = {
       getWorker(_id, label) {
-        const url = label === 'json' ? '/vs/language/json/json.worker.js' : '/vs/editor/editor.worker.js';
+        const url = webPath(label === 'json' ? 'vs/language/json/json.worker.js' : 'vs/editor/editor.worker.js');
         return new Worker(url, { type: 'module', name: label });
       },
     };
-    if (!document.querySelector('link[href="/vs/editor/editor.main.css"]')) {
+    const cssHref = webPath('vs/editor/editor.main.css');
+    if (!document.querySelector(`link[data-monaco-css="${cssHref}"]`)) {
       const link = document.createElement('link');
       link.rel = 'stylesheet';
-      link.href = '/vs/editor/editor.main.css';
+      link.href = cssHref;
+      link.dataset.monacoCss = cssHref;
       document.head.append(link);
     }
-    monacoLoad = import('/vs/editor/editor.main.js').then(mod => mod.default);
+    // A URL, not a literal specifier: the module graph has to resolve against
+    // the mount point, and a bare string would always resolve to "/vs/...".
+    monacoLoad = import(webPath('vs/editor/editor.main.js')).then(mod => mod.default);
   }
   return monacoLoad;
 }
@@ -360,7 +407,7 @@ function sortJSON(value) {
 }
 function loadModelSchema(monaco) {
   if (!schemaLoad) {
-    schemaLoad = fetch('/model.schema.json').then(response => {
+    schemaLoad = fetch(webPath('model.schema.json')).then(response => {
       if (!response.ok) throw new Error('model schema HTTP ' + response.status);
       return response.json();
     }).then(schemaDoc => {
@@ -640,7 +687,7 @@ async function refreshCatalog(runner) {
   delete catalogRefreshNotes[runner];
   renderCatalogs();
   try {
-    const response = await fetch('/api/catalog-refresh', {
+    const response = await fetch(webPath('api/catalog-refresh'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({text, runner}),
@@ -671,7 +718,7 @@ async function probeCatalog(provider) {
   delete catalogRefreshNotes[provider];
   renderCatalogs();
   try {
-    const response = await fetch('/api/catalog-probe', {
+    const response = await fetch(webPath('api/catalog-probe'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({text, provider, protocol, mergeNative: mergeNativeEnabled()}),
@@ -1667,7 +1714,7 @@ function render() {
   if(tab==='compare')openComparePanel();
   // The dashboard reads the running proxy's files; it never touches the draft,
   // so switching to it asks for no confirmation.
-  if(tab==='stats'){setStatsChangeHandler(syncURL);openStatsPanel();}
+  if(tab==='stats'){setStatsChangeHandler(syncURL);observeTimeline();openStatsPanel();redrawStatsTimeline();}
 }
 document.querySelectorAll('[data-tab]').forEach(el=>el.onclick=async()=>{if(!(await mayDiscardFields())||!(await mayDiscardSync())||!(await mayDiscardCompare()))return;flushJSONToDraft();tab=el.dataset.tab;selected=0;selectedVariant=selectedProvider=-1;$('search').value='';render();state();validate();});
 $('add').onclick=async()=>{
@@ -1714,5 +1761,13 @@ $('dsh-credentials-add').onclick=async()=>{
   finally { busy = false; state(); }
 };
 $('download').onclick=async()=>{const file=selectedPreviewFile();const mime=file.format==='yaml'?'text/yaml':file.format==='json'?'application/json':'application/toml';const url=URL.createObjectURL(new Blob([file.content],{type:mime}));const link=node('a');link.href=url;link.download=file.name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
-window.addEventListener('beforeunload',event=>{if(text!==saved||fieldErrors.size||syncDirty||compareDirty){event.preventDefault();event.returnValue='';}});
-load();
+window.addEventListener('beforeunload',event=>{if(!statsMode&&(text!==saved||fieldErrors.size||syncDirty||compareDirty)){event.preventDefault();event.returnValue='';}});
+if (statsMode) {
+  // Read-only: no /api/config read, so a broken or mid-edit config file cannot
+  // make the board fail, and the page has nothing to save. render() opens the
+  // panel and resolves the drawn width, so nothing else is needed here.
+  tab = 'stats';
+  render();
+} else {
+  load();
+}

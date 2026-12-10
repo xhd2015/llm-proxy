@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -691,7 +692,36 @@ func startConfigProxy(path string) error {
 	if handler.stats != nil {
 		fmt.Printf("Stats: %s\n", statsDirFor(config))
 	}
+	// The editor is served by this process when the address is local, so print
+	// the URLs once instead of making the reader guess them.
+	if listenIsLoopback(config.Listen) {
+		fmt.Printf("Web: %s\n", proxyWebURL(config.Listen, WebPrefix))
+		fmt.Printf("Stats board: %s\n", proxyWebURL(config.Listen, WebStatsPath))
+	} else {
+		fmt.Fprintf(os.Stderr, "warning: /web is off because listen %s is not loopback; the editor writes %s.\n", config.Listen, path)
+		fmt.Fprintln(os.Stderr, "         Bind 127.0.0.1, or run: llm-proxy web --config FILE")
+	}
 	return http.ListenAndServe(config.Listen, handler)
+}
+
+// proxyWebURL renders a browsable URL for a listen address. A wildcard bind is
+// rewritten to loopback: the printed link has to be clickable, and only the
+// loopback form can be reached from this machine's browser.
+func proxyWebURL(listen, path string) string {
+	return "http://" + dialableListen(listen) + path
+}
+
+// dialableListen turns a bind address into an address a browser can dial.
+func dialableListen(listen string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil {
+		return listen
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || (net.ParseIP(host) != nil && net.ParseIP(host).IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 type configHandler struct {
@@ -734,6 +764,10 @@ type configHandler struct {
 	commandCodePools []*commandcode.AccountPool
 	// quotaPools backs the OpenCode Go accounts in GET /v1/accounts.
 	quotaPools []*quota.Pool
+
+	// web is the browser editor served under /web. It is built on first use so
+	// a proxy still starts when its config cannot be read as an editor document.
+	web webMount
 }
 
 type effectiveHandlerRoute struct {
@@ -1119,6 +1153,9 @@ func buildProviderProtocolHandler(route effectiveRoute, endpoint string, logger 
 
 func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.serveAdmin(w, r) {
+		return
+	}
+	if h.serveWeb(w, r) {
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {

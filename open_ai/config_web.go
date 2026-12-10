@@ -26,6 +26,32 @@ import (
 //go:embed config_web
 var configWebAssets embed.FS
 
+// configWebCSP is the policy both entry points send. Monaco lays lines out with
+// inline styles, and its stylesheet uses data-URI fonts and images. Scripts stay
+// on this origin, which is what keeps the editor's control endpoints reachable
+// only from the page itself.
+const configWebCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+// configWebStatsDocument returns index.html rewritten for the read-only stats
+// board: the same document with the editor shell switched off. Serving one
+// document in two modes is what keeps the stats markup single-sourced.
+func configWebStatsDocument() ([]byte, error) {
+	document, err := configWebAssets.ReadFile("config_web/index.html")
+	if err != nil {
+		return nil, err
+	}
+	// The marker is a static attribute on <body>, so no template engine and no
+	// escaping rules are involved: a missed replacement is impossible because
+	// the build fails the test that asserts it.
+	const anchor = "<body>"
+	index := strings.Index(string(document), anchor)
+	if index < 0 {
+		return nil, fmt.Errorf("index.html has no %s tag", anchor)
+	}
+	swapped := string(document)[:index+len(anchor)-1] + ` data-mode="stats">` + string(document)[index+len(anchor):]
+	return []byte(swapped), nil
+}
+
 const configWebHelp = `
 Usage: llm-proxy web --config FILE
        llm-proxy --config FILE web
@@ -33,6 +59,9 @@ Usage: llm-proxy web --config FILE
 Edit the selected JSON config and preview DSH, Codex, and Grok exports in a local browser.
 The server binds to 127.0.0.1 on an automatic port. Ctrl+C stops it.
 No authentication is required; local processes can access the selected config.
+A running proxy already serves this editor at /web and the stats board at
+/web/stats, so this command is for a config whose proxy is stopped, running on
+another machine, or running under another user.
 Save validates, checks for external changes, and backs up the old file.
 Runner settings change only when you edit the on-disk side of a preview diff and
 press Save; each Save backs the runner file up first and leaves the rest of it
@@ -256,9 +285,7 @@ func newConfigWebHandlerWithNative(store *configWebStore, host string, native *n
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		// Monaco lays lines out with inline styles, and its stylesheet uses
-		// data-URI fonts and images. Scripts stay on this origin.
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		w.Header().Set("Content-Security-Policy", configWebCSP)
 		if r.Host != host || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+host) {
 			http.Error(w, "forbidden origin or host", http.StatusForbidden)
 			return
@@ -503,7 +530,7 @@ func codexCatalogTarget(targetPath, generated string) (state, content, note stri
 
 func configWebAssetAllowed(path string) bool {
 	switch path {
-	case "/", "/app.js", "/tree.mjs", "/url-state.mjs", "/model-run.mjs", "/editor-controls.mjs", "/confirm-modal.mjs", "/stats-view.mjs", "/stats-panel.mjs", "/style.css", "/model.schema.json":
+	case "/", "/app.js", "/tree.mjs", "/url-state.mjs", "/model-run.mjs", "/editor-controls.mjs", "/confirm-modal.mjs", "/stats-view.mjs", "/stats-panel.mjs", "/stats-timeline.mjs", "/asset-base.mjs", "/style.css", "/model.schema.json":
 		return true
 	}
 	if !strings.HasPrefix(path, "/vs/") || strings.HasSuffix(path, "/") || strings.Contains(path, "..") || strings.Contains(path, `\`) {

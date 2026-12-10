@@ -1,3 +1,8 @@
+import {webPath} from './asset-base.mjs';
+import {
+  bucketCountLine, medianRateSeries, rateSeries, renderTimeline, roundBars,
+  timelineEmpty, tokenBars, waitSeries,
+} from './stats-timeline.mjs';
 import {
   accountLabel, filterGroups, hasRows, kfmt, latency, latencyPair, providerLine,
   rate, rateCeiling, ratePercent, readAtLine, runnerLabel, seconds, sparkBars,
@@ -75,7 +80,7 @@ async function load() {
   error = '';
   render();
   try {
-    const response = await fetch('/api/stats', {
+    const response = await fetch(webPath('api/stats'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       // The runner filter changes the aggregate itself (KPI, groups, recent),
@@ -167,9 +172,92 @@ function render() {
     return;
   }
   renderGroups(filterGroups(board.groups, query));
+  drawTimeline();
   renderAccounts();
   renderRunners();
   renderRecent();
+}
+
+/**
+ * buildTimeline describes the board's series as the panels the renderer draws.
+ *
+ * The board carries a series only when it is grouped by provider+model; the
+ * other groupings have no single line to plot, so the card stays hidden rather
+ * than showing an empty frame. Returns null when there is nothing to draw.
+ */
+function buildTimeline() {
+  const series = Array.isArray(board.series) ? board.series : [];
+  const card = $('stats-timeline-card');
+  if (card) card.hidden = series.length === 0;
+  if (!series.length) return null;
+  const hint = $('stats-timeline-hint');
+  if (hint) {
+    // Say why the edge buckets can look low: they are clipped by the window, not
+    // by a drop in traffic. The bucket count is one more than the nominal
+    // window/size whenever the window starts or ends inside a bucket, and that
+    // extra bucket is kept rather than trimmed so no round is dropped.
+    const partial = series.filter(slot => slot.partial).length;
+    // Say what is actually true of the edge buckets: they cover less time. Do
+    // not infer lower traffic from that — a short bucket can be busier than a
+    // full one, and the chart would then be blamed for a dip it did not cause.
+    const edge = partial
+      ? ' The first and last buckets each cover less than a full bucket of time, because the window starts and ends inside them.'
+      : '';
+    hint.textContent = `The selected window split into ${bucketCountLine(board.bucketSeconds, series.length)}. `
+      + 'A rate is the bucket\u2019s tokens divided by its own streaming time; a bucket with no rounds '
+      + `breaks the line instead of drawing a false zero.${edge}`;
+  }
+  return [
+    {
+      host: $('stats-timeline-rate'),
+      series,
+      kind: 'rate',
+      label: 'throughput over the window',
+      tall: true,
+      lines: [
+        {color: '#0969da', width: 2, values: rateSeries(series)},
+        {color: '#79b8ff', width: 1.3, dash: '4 3', values: medianRateSeries(series)},
+      ],
+      bars: tokenBars(series),
+      barColor: '#cfe3f7',
+      emptyNote: timelineEmpty(board),
+    },
+    {
+      host: $('stats-timeline-ttft'),
+      series,
+      kind: 'ttft',
+      label: 'first token latency over the window',
+      lines: [
+        {color: '#d4a72c', width: 1.4, values: waitSeries(series, 'firstTokenP95')},
+        {color: '#cf222e', width: 2, values: waitSeries(series, 'firstTokenP50')},
+      ],
+      emptyNote: timelineEmpty(board),
+    },
+    {
+      host: $('stats-timeline-rounds'),
+      series,
+      kind: 'rounds',
+      label: 'round volume over the window',
+      lines: [],
+      bars: roundBars(series),
+      barColor: '#7fae7f',
+      emptyNote: timelineEmpty(board),
+    },
+  ];
+}
+
+/**
+ * drawTimeline renders every panel from the current board. It is separate from
+ * buildTimeline so a resize can redraw without re-aggregating or refetching.
+ */
+function drawTimeline() {
+  const panels = buildTimeline();
+  for (const panel of panels || []) renderTimeline(panel.host, panel);
+}
+
+/** redrawStatsTimeline re-renders the timeline at the current width. */
+export function redrawStatsTimeline() {
+  if (board) drawTimeline();
 }
 
 /** clearLists drops the rendered rows without touching the static skeleton. */
