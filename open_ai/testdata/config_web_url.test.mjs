@@ -120,3 +120,17 @@ test('parseStatsURL defaults the controls rather than inventing them', () => {
   assert.equal(state.groupBy, '');
   assert.equal(state.statsRunner, '');
 });
+
+test('stats tab carries the user grouping', () => {
+  // A by-user board is a link someone shares ("who used this window"), so the
+  // grouping has to survive the round trip like the other two.
+  assert.equal(editorSearch({tab: 'stats', groupBy: 'user'}), '?tab=stats&groupBy=user');
+  assert.equal(parseEditorURL('?tab=stats&groupBy=user').groupBy, 'user');
+  assert.equal(parseStatsURL('?groupBy=user').groupBy, 'user');
+
+  // This parse is deliberately not a validator: it reports what the URL says,
+  // and the panel's allowlist (applyStatsState) is what refuses an unknown
+  // grouping before it becomes a request. Asserting the pass-through keeps that
+  // division of labour visible instead of implying a check that is not here.
+  assert.equal(parseStatsURL('?groupBy=users').groupBy, 'users');
+});

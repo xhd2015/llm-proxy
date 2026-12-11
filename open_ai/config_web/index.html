@@ -32,7 +32,7 @@
       <p class="hint stats-lede">One line per proxied round, aggregated from <span class="mono">~/.llm-proxy/stats/*.jsonl</span>. A round&rsquo;s rate is <span class="mono">count &divide; durationMs</span>; a model&rsquo;s tok/s is token-weighted over its streaming rounds, so a buffered round contributes tokens but no rate.</p>
       <div class="stats-toolbar">
         <div class="seg" id="stats-window" role="group" aria-label="Window"><button data-window="1h" aria-pressed="false">1h</button><button data-window="24h" aria-pressed="true">24h</button><button data-window="7d" aria-pressed="false">7d</button><button data-window="30d" aria-pressed="false">30d</button></div>
-        <select id="stats-group" aria-label="Group by"><option value="provider-model">provider + model</option><option value="provider">provider</option><option value="account">account</option></select>
+        <select id="stats-group" aria-label="Group by"><option value="provider-model">provider + model</option><option value="provider">provider</option><option value="account">account</option><option value="user">user</option></select>
         <select id="stats-runner" aria-label="Agent runner"><option value="">all runners</option></select>
         <input id="stats-search" aria-label="Filter models" placeholder="Filter model or account…">
       </div>
@@ -72,6 +72,11 @@
           </div>
         </div>
         <div id="stats-groups"></div>
+        <div class="stats-card stats-byuser" id="stats-users-card">
+          <h3>By user</h3>
+          <p class="hint">From the request header <span class="mono">X-Llm-Proxy-User</span>, believed only from a loopback caller. Rounds that carried no identity are kept as one <span class="mono">(unattributed)</span> row rather than dropped, so this table adds up to the rounds above.</p>
+          <div class="stats-tablewrap"><table><thead><tr><th>User</th><th class="stats-num">Rounds</th><th class="stats-num">Tokens</th><th class="stats-num">Share</th><th class="stats-num">tok/s</th><th class="stats-num stats-col-pct">p50 / p95</th><th class="stats-num stats-col-ttft">TTFT p50</th><th class="stats-num stats-col-sessions">Sessions</th></tr></thead><tbody id="stats-users"></tbody></table></div>
+        </div>
         <div class="stats-grid">
           <div class="stats-card" id="stats-accounts-card">
             <h3>By account</h3>

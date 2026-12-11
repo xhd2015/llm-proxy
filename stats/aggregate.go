@@ -49,7 +49,17 @@ const (
 	GroupByProviderModel GroupBy = "provider-model"
 	GroupByProvider      GroupBy = "provider"
 	GroupByAccount       GroupBy = "account"
+	GroupByUser          GroupBy = "user"
 )
+
+// UnattributedUser names the user row that collects rounds whose request
+// carried no identity.
+//
+// It is a key, not a placeholder: a round nobody signed is a real share of the
+// traffic, and dropping it would make the by-user table disagree with the round
+// total it is shown next to. The parentheses keep it from ever colliding with a
+// real name, which the identity header cannot produce.
+const UnattributedUser = "(unattributed)"
 
 // ParseGroupBy validates a grouping, defaulting to provider+model.
 func ParseGroupBy(value string) (GroupBy, error) {
@@ -58,10 +68,10 @@ func ParseGroupBy(value string) (GroupBy, error) {
 	}
 	group := GroupBy(strings.ToLower(strings.TrimSpace(value)))
 	switch group {
-	case GroupByProviderModel, GroupByProvider, GroupByAccount:
+	case GroupByProviderModel, GroupByProvider, GroupByAccount, GroupByUser:
 		return group, nil
 	}
-	return GroupByProviderModel, errors.New(`unknown groupBy; use "provider-model", "provider", or "account"`)
+	return GroupByProviderModel, errors.New(`unknown groupBy; use "provider-model", "provider", "account", or "user"`)
 }
 
 // recentLimit is how many recent rounds the board carries.
@@ -86,11 +96,21 @@ type Board struct {
 	Lines   int    `json:"lines"`
 	Skipped int    `json:"skipped"`
 
-	Totals   Totals        `json:"totals"`
-	Groups   []Group       `json:"groups"`
-	Accounts []AccountRow  `json:"accounts"`
-	Runners  []RunnerRow   `json:"runners"`
-	Recent   []RecentRound `json:"recent"`
+	Totals   Totals       `json:"totals"`
+	Groups   []Group      `json:"groups"`
+	Accounts []AccountRow `json:"accounts"`
+	// Users is the By user table: one row per identity, plus UnattributedUser
+	// for rounds nobody signed. Always present, in every grouping, because the
+	// card answers "who used this window" regardless of how the rows above are
+	// split. Ordered by tokens, except that UnattributedUser is always last:
+	// an unattributed share is the majority on an unauthenticated deployment,
+	// and putting it first would push the real users off the top of the card.
+	Users []UserRow `json:"users"`
+	// Attributed counts the rounds that carried an identity. It is not the sum
+	// of Users, so it stays meaningful when Users is empty.
+	Attributed int           `json:"attributed"`
+	Runners    []RunnerRow   `json:"runners"`
+	Recent     []RecentRound `json:"recent"`
 	// Series is the window as a fixed number of equal time buckets, oldest
 	// first, empty buckets included. It is what the dashboard's timeline draws.
 	// Only a provider+model board carries one: the other groupings do not have
@@ -186,9 +206,33 @@ type ModelRow struct {
 	FirstTokenP95 float64  `json:"firstTokenP95"`
 	MedianWindow  float64  `json:"medianWindowSeconds"`
 	Accounts      []string `json:"accounts"`
-	Runners       []string `json:"runners"`
+	// Users names the identities that hit this model, in the same spirit as
+	// Accounts. UnattributedUser appears here too, because "some of this
+	// model's rounds were unsigned" is a fact about the row, not a gap to hide.
+	Users   []string `json:"users"`
+	Runners []string `json:"runners"`
 	// Hourly is the token histogram over the window, oldest first.
 	Hourly []int `json:"hourly"`
+}
+
+// UserRow is one identity's line in the By user table.
+type UserRow struct {
+	// User is the identity from the request, or UnattributedUser.
+	User      string  `json:"user"`
+	Rounds    int     `json:"rounds"`
+	Streaming int     `json:"streaming"`
+	Tokens    int     `json:"tokens"`
+	Weighted  float64 `json:"weighted"`
+	P50       float64 `json:"p50"`
+	P95       float64 `json:"p95"`
+	// FirstTokenP50/P95 are the wait before the first token, in ms.
+	FirstTokenP50 float64 `json:"firstTokenP50"`
+	FirstTokenP95 float64 `json:"firstTokenP95"`
+	// Sessions counts the distinct sessions this identity appeared in, and
+	// Providers the distinct providers it reached. Together they separate "one
+	// long session" from "many clients", which the token total alone cannot.
+	Sessions  int      `json:"sessions"`
+	Providers []string `json:"providers"`
 }
 
 // AccountRow is one credential's line in the By account table.
@@ -272,6 +316,7 @@ func Aggregate(opts AggregateOptions) (Board, error) {
 		ReadAt:   at.Format(TimeLayout),
 		Groups:   []Group{},
 		Accounts: []AccountRow{},
+		Users:    []UserRow{},
 		Runners:  []RunnerRow{},
 		Recent:   []RecentRound{},
 	}
@@ -358,6 +403,7 @@ type aggregateKey struct {
 	provider string
 	model    string
 	account  string
+	user     string
 }
 
 // bucket is one row's running totals.
@@ -371,17 +417,23 @@ type bucket struct {
 	// waits holds each round's first-token latency in ms. A round that did not
 	// measure one contributes nothing, so the percentile is over measured rounds
 	// only: a 0 from a buffered round would otherwise drag it to zero.
-	waits    []int64
-	accounts map[string]struct{}
-	runners  map[string]struct{}
-	hourly   []int
+	waits     []int64
+	accounts  map[string]struct{}
+	users     map[string]struct{}
+	sessions  map[string]struct{}
+	providers map[string]struct{}
+	runners   map[string]struct{}
+	hourly    []int
 }
 
 func newBucket() *bucket {
 	return &bucket{
-		accounts: map[string]struct{}{},
-		runners:  map[string]struct{}{},
-		hourly:   make([]int, histogramBuckets),
+		accounts:  map[string]struct{}{},
+		users:     map[string]struct{}{},
+		sessions:  map[string]struct{}{},
+		providers: map[string]struct{}{},
+		runners:   map[string]struct{}{},
+		hourly:    make([]int, histogramBuckets),
 	}
 }
 
@@ -395,6 +447,17 @@ func (b *bucket) add(event Event, hour int) {
 	}
 	if event.AgentRunner != "" {
 		b.runners[event.AgentRunner] = struct{}{}
+	}
+	// User is collected for every bucket, not only a user-grouped one: a model
+	// row reports which identities hit it, which is the same fact the by-user
+	// table aggregates. An empty identity is recorded under UnattributedUser so
+	// the two views name the same bucket.
+	b.users[userKeyOf(event.User)] = struct{}{}
+	if event.SessionID != "" {
+		b.sessions[event.SessionID] = struct{}{}
+	}
+	if event.Provider != "" {
+		b.providers[event.Provider] = struct{}{}
 	}
 	if hour >= 0 && hour < len(b.hourly) {
 		b.hourly[hour] += event.Token.Count
@@ -430,6 +493,9 @@ type accumulator struct {
 	rowKeys    []aggregateKey
 	accounts   map[aggregateKey]*bucket
 	accountKey []aggregateKey
+	users      map[string]*bucket
+	userKeys   []string
+	attributed int
 	runners    map[string]*bucket
 	runnerKeys []string
 	totals     *bucket
@@ -438,9 +504,9 @@ type accumulator struct {
 	// series is the timeline: one bucket per time slot across the window, sized
 	// up front so an empty slot costs an allocation and nothing else. Nil when
 	// the grouping has no single line to plot.
-	series       []*bucket
-	bucketSize   time.Duration
-	seriesStart  time.Time
+	series      []*bucket
+	bucketSize  time.Duration
+	seriesStart time.Time
 }
 
 func newAccumulator(groupBy GroupBy, runner string, cutoff, now time.Time, span time.Duration) *accumulator {
@@ -453,6 +519,7 @@ func newAccumulator(groupBy GroupBy, runner string, cutoff, now time.Time, span 
 		runnerSeen: map[string]struct{}{},
 		rows:       map[aggregateKey]*bucket{},
 		accounts:   map[aggregateKey]*bucket{},
+		users:      map[string]*bucket{},
 		runners:    map[string]*bucket{},
 		totals:     newBucket(),
 	}
@@ -569,6 +636,22 @@ func (a *accumulator) add(event Event, at time.Time) {
 		accountRow.add(event, -1)
 	}
 
+	// The By user table is built in every grouping, unlike By account: it
+	// answers "who used this window" and that question does not depend on how
+	// the rows above are split. Unattributed rounds form their own row rather
+	// than vanishing, so the table sums to the round total beside it.
+	userKey := userKeyOf(event.User)
+	userRow := a.users[userKey]
+	if userRow == nil {
+		userRow = newBucket()
+		a.users[userKey] = userRow
+		a.userKeys = append(a.userKeys, userKey)
+	}
+	userRow.add(event, -1)
+	if userKey != UnattributedUser {
+		a.attributed++
+	}
+
 	runnerRow := a.runners[event.AgentRunner]
 	if runnerRow == nil {
 		runnerRow = newBucket()
@@ -625,11 +708,28 @@ func (a *accumulator) keyFor(event Event) aggregateKey {
 		return aggregateKey{provider: event.Provider}
 	case GroupByAccount:
 		return aggregateKey{provider: event.Provider, account: event.Account}
+	case GroupByUser:
+		// One row per identity. The provider is deliberately not part of the
+		// key: "who used how much" is one question, and splitting a user across
+		// the providers they reached would answer a different one. The provider
+		// set is a column instead.
+		return aggregateKey{user: userKeyOf(event.User)}
 	default:
 		// One row per model: the accounts that served it are a column, not a
 		// row split, which is what the dashboard shows as chips.
 		return aggregateKey{provider: event.Provider, model: event.Model}
 	}
+}
+
+// userKeyOf maps an identity onto its row key. An absent identity is a key of
+// its own rather than an empty string, so it sorts and filters like a name and
+// never collapses into a row that happens to have no user either.
+func userKeyOf(user string) string {
+	trimmed := strings.TrimSpace(user)
+	if trimmed == "" {
+		return UnattributedUser
+	}
+	return trimmed
 }
 
 // finish converts the accumulator into the board's sections.
@@ -666,6 +766,7 @@ func (a *accumulator) finish(board *Board) {
 			FirstTokenP95: latencyPercentile(row.waits, 0.95),
 			MedianWindow:  medianWindow(row.windows),
 			Accounts:      sortedKeys(row.accounts),
+			Users:         sortedKeys(row.users),
 			Runners:       sortedKeys(row.runners),
 			Hourly:        row.hourly,
 		})
@@ -701,6 +802,34 @@ func (a *accumulator) finish(board *Board) {
 		return board.Accounts[i].Tokens > board.Accounts[j].Tokens
 	})
 
+	for _, key := range a.userKeys {
+		row := a.users[key]
+		board.Users = append(board.Users, UserRow{
+			User:          key,
+			Rounds:        row.rounds,
+			Streaming:     row.streaming,
+			Tokens:        row.tokens,
+			Weighted:      weighted(row.tokens, row.durationMs),
+			P50:           percentile(row.rates, 0.50),
+			P95:           percentile(row.rates, 0.95),
+			FirstTokenP50: latencyPercentile(row.waits, 0.50),
+			FirstTokenP95: latencyPercentile(row.waits, 0.95),
+			Sessions:      len(row.sessions),
+			Providers:     sortedKeys(row.providers),
+		})
+	}
+	// Biggest consumer first, except that the unattributed row is pinned last.
+	// On an unauthenticated deployment it is the majority, and letting it lead
+	// would bury the one row a reader opened this table to see.
+	sort.SliceStable(board.Users, func(i, j int) bool {
+		left, right := board.Users[i], board.Users[j]
+		if (left.User == UnattributedUser) != (right.User == UnattributedUser) {
+			return right.User == UnattributedUser
+		}
+		return left.Tokens > right.Tokens
+	})
+	board.Attributed = a.attributed
+
 	for _, name := range a.runnerKeys {
 		row := a.runners[name]
 		board.Runners = append(board.Runners, RunnerRow{
@@ -735,9 +864,9 @@ func (a *accumulator) finish(board *Board) {
 		for index, slot := range a.series {
 			start := a.seriesStart.Add(time.Duration(index) * a.bucketSize)
 			board.Series[index] = Bucket{
-				At:            start.Format(TimeLayout),
-				Rounds:        slot.rounds,
-				Tokens:        slot.tokens,
+				At:     start.Format(TimeLayout),
+				Rounds: slot.rounds,
+				Tokens: slot.tokens,
 				// The first and last slots can begin before the cutoff or end
 				// after now, so they hold fewer rounds than their width allows.
 				Partial:       start.Before(a.cutoff) || start.Add(a.bucketSize).After(a.now),
@@ -765,6 +894,11 @@ func (a *accumulator) finish(board *Board) {
 // displayName is the row title: the model id for a model row, the account for
 // an account-grouped row, and the provider name for a provider-grouped one.
 func displayName(key aggregateKey) string {
+	if key.user != "" {
+		// A user-grouped row has no provider or model to fall back on, and the
+		// key already holds the identity (or UnattributedUser).
+		return key.user
+	}
 	if key.model != "" {
 		return key.model
 	}

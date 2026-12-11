@@ -5,8 +5,8 @@ import {
 } from './stats-timeline.mjs';
 import {
   accountLabel, filterGroups, hasRows, kfmt, latency, latencyPair, providerLine,
-  rate, rateCeiling, ratePercent, readAtLine, runnerLabel, seconds, sparkBars,
-  streamingNote,
+  isUnattributed, rate, rateCeiling, ratePercent, readAtLine, runnerLabel, seconds,
+  sharePercent, sparkBars, streamingNote, UNATTRIBUTED_USER, userLabel,
 } from './stats-view.mjs';
 
 // The Stats tab renders one already-aggregated board. Nothing here writes: the
@@ -54,7 +54,7 @@ export function setStatsChangeHandler(handler) {
 export function applyStatsState(value) {
   if (!value) return;
   if (['1h', '24h', '7d', '30d'].includes(value.window)) windowName = value.window;
-  if (['provider-model', 'provider', 'account'].includes(value.groupBy)) groupName = value.groupBy;
+  if (['provider-model', 'provider', 'account', 'user'].includes(value.groupBy)) groupName = value.groupBy;
   // The stats tab has its own runner vocabulary (every runner the window saw,
   // including an empty "all"), so it reads statsRunner rather than the preview
   // runner that parseEditorURL also returns.
@@ -173,6 +173,7 @@ function render() {
   }
   renderGroups(filterGroups(board.groups, query));
   drawTimeline();
+  renderUsers();
   renderAccounts();
   renderRunners();
   renderRecent();
@@ -262,10 +263,11 @@ export function redrawStatsTimeline() {
 
 /** clearLists drops the rendered rows without touching the static skeleton. */
 function clearLists() {
-  for (const id of ['stats-groups', 'stats-accounts', 'stats-runners', 'stats-recent']) {
+  for (const id of ['stats-groups', 'stats-users', 'stats-accounts', 'stats-runners', 'stats-recent']) {
     const host = $(id);
     if (host) host.replaceChildren();
   }
+  $('stats-users-card').hidden = true;
   $('stats-accounts-card').hidden = true;
   $('stats-recent-card').hidden = true;
 }
@@ -298,7 +300,7 @@ function renderRunnerOptions() {
 function renderKpis() {
   const totals = board.totals || {};
   $('stats-rounds').textContent = (Number(totals.rounds) || 0).toLocaleString();
-  $('stats-rounds-note').textContent = streamingNote(totals);
+  $('stats-rounds-note').textContent = streamingNote(totals, board.attributed);
   $('stats-tokens').textContent = kfmt(totals.tokens);
   $('stats-weighted').textContent = rate(totals.weighted);
   $('stats-p50').textContent = rate(totals.p50);
@@ -362,6 +364,21 @@ function modelRow(row, ceiling) {
     accounts.append(node('span', 'single credential', 'stats-none'));
   }
 
+  // Users ride under the model name instead of joining the account chips. That
+  // column is capped at 190px, and a second chip group there squeezes the model
+  // name into one letter per line at the board's own width. A separate line
+  // costs vertical space and nothing else.
+  const userNames = userLabel(row);
+  if (userNames.length) {
+    const users = node('div', undefined, 'stats-users');
+    users.append(node('span', 'users', 'stats-users-label'));
+    for (const name of userNames) {
+      const unattributed = name === UNATTRIBUTED_USER;
+      users.append(node('span', name, unattributed ? 'tag stats-tag-unattr' : 'tag user'));
+    }
+    model.append(users);
+  }
+
   const rounds = metric(String(row.rounds), 'rounds', 'stats-rounds-cell');
   const tokens = metric(kfmt(row.tokens), 'tokens', 'stats-tokens-cell');
 
@@ -423,6 +440,64 @@ function sparkline(values) {
     svg.append(rect);
   }
   return svg;
+}
+
+/**
+ * renderUsers draws the By user table.
+ *
+ * The card is always shown when there is data, even if every round is
+ * unattributed: "nobody signed" is an answer, and hiding the card would leave a
+ * reader unable to tell it apart from a board that cannot attribute at all. The
+ * server has already ordered the rows and pinned (unattributed) last.
+ */
+function renderUsers() {
+  const rows = board.users || [];
+  $('stats-users-card').hidden = rows.length === 0;
+  const total = Number(board?.totals?.tokens) || 0;
+  const body = $('stats-users');
+  body.replaceChildren(...rows.map((row) => {
+    const tr = node('tr');
+    if (isUnattributed(row)) tr.className = 'stats-row-unattr';
+
+    const who = node('td');
+    if (isUnattributed(row)) {
+      // Dashed and unaccented: a real number, but not a person.
+      who.append(node('span', row.user, 'tag stats-tag-unattr'));
+      who.title = 'Rounds whose request carried no X-Llm-Proxy-User identity.';
+    } else {
+      who.append(node('span', row.user, 'tag user'));
+    }
+
+    const share = node('td', undefined, 'stats-num stats-share');
+    const bar = node('span', undefined, 'stats-share-bar' + (isUnattributed(row) ? ' unattr' : ''));
+    const fill = node('span', undefined, 'stats-share-fill');
+    fill.style.width = sharePercent(row.tokens, total) + '%';
+    bar.append(fill);
+    share.append(bar, document.createTextNode(' ' + sharePercent(row.tokens, total) + '%'));
+
+    tr.append(
+      who,
+      node('td', String(row.rounds), 'stats-num'),
+      node('td', kfmt(row.tokens), 'stats-num'),
+      share,
+      node('td', rate(row.weighted), 'stats-num stats-strong'),
+      percentileCell(row, 'stats-col-pct'),
+      node('td', latency(row.firstTokenP50), 'stats-num stats-muted stats-col-ttft'),
+      node('td', String(Number(row.sessions) || 0), 'stats-num stats-muted stats-col-sessions'),
+    );
+    return tr;
+  }));
+}
+
+/** percentileCell renders p50 / p95 in one cell, shared by the two tables. */
+function percentileCell(row, className) {
+  const cell = node('td', undefined, 'stats-num ' + (className || ''));
+  cell.append(
+    node('b', rate(row.p50)),
+    document.createTextNode(' / '),
+    node('span', rate(row.p95), 'stats-muted'),
+  );
+  return cell;
 }
 
 function renderAccounts() {

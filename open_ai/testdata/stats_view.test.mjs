@@ -3,8 +3,64 @@ import assert from 'node:assert/strict';
 import {
   accountLabel, filterGroups, hasRows, kfmt, latency, latencyPair, providerLine,
   rate, rateCeiling, ratePercent, readAtLine, runnerLabel, seconds, sparkBars,
-  stamp, streamingNote,
+  stamp, streamingNote, isUnattributed, sharePercent, userLabel, UNATTRIBUTED_USER,
 } from '../config_web/stats-view.mjs';
+
+test('userLabel names the identities that hit a row', () => {
+  assert.deepEqual(userLabel({users: ['alice', 'bob']}), ['alice', 'bob']);
+  // The unattributed bucket is a real name the server sends, so it survives.
+  assert.deepEqual(userLabel({users: [UNATTRIBUTED_USER]}), [UNATTRIBUTED_USER]);
+  // No field at all predates the by-user table; it must not read as a user.
+  assert.deepEqual(userLabel({}), []);
+  assert.deepEqual(userLabel({users: ['', null]}), []);
+});
+
+test('isUnattributed marks only the signed-out row', () => {
+  assert.equal(isUnattributed({user: UNATTRIBUTED_USER}), true);
+  assert.equal(isUnattributed({user: 'alice'}), false);
+  assert.equal(isUnattributed({}), false);
+});
+
+test('sharePercent is a token share of the window', () => {
+  assert.equal(sharePercent(42966, 507261), 8.5);
+  assert.equal(sharePercent(507261, 507261), 100);
+  // A row that recorded no tokens has no share; the bar stays empty rather than
+  // claiming a slice, and a zero window cannot divide.
+  assert.equal(sharePercent(0, 100), 0);
+  assert.equal(sharePercent(10, 0), 0);
+});
+
+test('streamingNote names attribution only when some round has an identity', () => {
+  const totals = {streaming: 588, rounds: 622};
+  // Zero attributed is the unauthenticated deployment: adding "0 attributed"
+  // would clutter every board while saying nothing new.
+  assert.equal(streamingNote(totals, 0), '588 streaming · 34 non-streaming');
+  assert.equal(streamingNote(totals, 22), '588 streaming · 34 non-streaming · 22 attributed');
+  // The old single-argument call still works, which the panel relies on when a
+  // board predates the field.
+  assert.equal(streamingNote(totals), '588 streaming · 34 non-streaming');
+});
+
+test('filterGroups finds a model row by the user that hit it', () => {
+  const groups = [{
+    provider: 'ais-anthropic',
+    rows: [
+      {provider: 'ais-anthropic', model: 'claude', users: ['xhw404-cq', UNATTRIBUTED_USER], accounts: []},
+      {provider: 'ais-anthropic', model: 'other', users: [UNATTRIBUTED_USER], accounts: []},
+    ],
+  }];
+  // The chip is on the page, so the search box has to see it.
+  const hit = filterGroups(groups, 'xhw404');
+  assert.equal(hit.length, 1);
+  assert.equal(hit[0].rows.length, 1);
+  assert.equal(hit[0].rows[0].model, 'claude');
+  // And the unattributed chip is searchable like any other name.
+  assert.equal(filterGroups(groups, 'unattrib')[0].rows.length, 2);
+  // A miss drops the whole provider section, which is what the panel renders
+  // as "No model matches the filter."
+  assert.equal(filterGroups(groups, 'nobody').length, 0);
+});
+
 
 test('kfmt abbreviates token counts', () => {
   assert.equal(kfmt(0), '0');

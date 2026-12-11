@@ -88,13 +88,21 @@ function round(n) {
   return Math.round(n * 10) / 10;
 }
 
-/** formatCount renders a round count with its rate window note. */
-export function streamingNote(totals) {
+/**
+ * formatCount renders a round count with its rate window note.
+ *
+ * attributed is passed separately from totals because it describes identity,
+ * not streaming: "0 attributed" is what tells a reader the proxy accepted no
+ * identities this window, which the other numbers cannot say.
+ */
+export function streamingNote(totals, attributed = 0) {
   const streaming = Number(totals?.streaming) || 0;
   const rounds = Number(totals?.rounds) || 0;
   const buffered = Math.max(0, rounds - streaming);
   if (!rounds) return 'no rounds in this window';
-  return `${streaming.toLocaleString()} streaming · ${buffered} non-streaming`;
+  const named = Number(attributed) || 0;
+  const line = `${streaming.toLocaleString()} streaming · ${buffered} non-streaming`;
+  return named > 0 ? `${line} · ${named.toLocaleString()} attributed` : line;
 }
 
 /** totalsLine is the small print under a provider's heading. */
@@ -130,6 +138,34 @@ export function accountLabel(row) {
   return row?.account ? [row.account] : [];
 }
 
+/**
+ * userLabel names the identities that hit a row.
+ *
+ * The server sends the unattributed bucket as a real name, so this only has to
+ * decide how a row with no identities at all reads: an empty list means the
+ * field predates the by-user table, not that nobody used it.
+ */
+export function userLabel(row) {
+  const users = Array.isArray(row?.users) ? row.users.filter(Boolean) : [];
+  return users;
+}
+
+/** isUnattributed reports whether a by-user row stands for the signed-out rounds. */
+export function isUnattributed(row) {
+  return String(row?.user || '') === UNATTRIBUTED_USER;
+}
+
+/** UNATTRIBUTED_USER mirrors the server's key for rounds with no identity. */
+export const UNATTRIBUTED_USER = '(unattributed)';
+
+/** sharePercent is a row's token share of the whole window, 0..100. */
+export function sharePercent(tokens, total) {
+  const part = Number(tokens) || 0;
+  const whole = Number(total) || 0;
+  if (part <= 0 || whole <= 0) return 0;
+  return Math.min(100, Math.round((part / whole) * 1000) / 10);
+}
+
 /** runnerLabel joins the agent runners a model served. */
 export function runnerLabel(row) {
   const runners = Array.isArray(row?.runners) ? row.runners.filter(Boolean) : [];
@@ -159,5 +195,10 @@ function matches(row, needle) {
   if (String(row?.model || '').toLowerCase().includes(needle)) return true;
   if (String(row?.provider || '').toLowerCase().includes(needle)) return true;
   const accounts = Array.isArray(row?.accounts) ? row.accounts : row?.account ? [row.account] : [];
-  return accounts.some((name) => String(name || '').toLowerCase().includes(needle));
+  if (accounts.some((name) => String(name || '').toLowerCase().includes(needle))) return true;
+  // A model row names its users, so "who used this" is answerable from the
+  // same search box as "which model". Without this the box silently ignored
+  // the user chips it renders.
+  const users = Array.isArray(row?.users) ? row.users : [];
+  return users.some((name) => String(name || '').toLowerCase().includes(needle));
 }
