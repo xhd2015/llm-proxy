@@ -297,9 +297,21 @@ func commonPrefix(left, right []string) int {
 	return limit
 }
 
+// sessionDir returns the directory one session (or child session) writes to.
+//
+// A child session nests under its parent, which is what lets a reader see a
+// title request as part of the session rather than beside it.
+func sessionDir(dir, user, session, scope string) string {
+	root := filepath.Join(dir, segment(user), segment(session))
+	if scope == "" {
+		return root
+	}
+	return filepath.Join(root, segment(scope))
+}
+
 // resolveJournalPath returns the journal path for a session, creating nothing.
-func resolveJournalPath(dir, user, session string) string {
-	return filepath.Join(dir, segment(user), segment(session), "messages.jsonl")
+func resolveJournalPath(dir, user, session, scope string) string {
+	return filepath.Join(sessionDir(dir, user, session, scope), "messages.jsonl")
 }
 
 // segment makes an untrusted header value safe as one path component.

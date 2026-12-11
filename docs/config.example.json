@@ -9,6 +9,33 @@
       "dir": "~/.llm-proxy/sessions-dump",
       "usersWhitelist": {
         "xhw404-cq": true
+      },
+      "titleGenRecognition": {
+        "enabled": true,
+        "promptMatch": {
+          "mode": "any",
+          "patterns": [
+            "Create a concise title for an AI coding-assistant session",
+            "Generate the session title from this JSON array of human messages"
+          ],
+          "matchSystem": true,
+          "matchMessages": true,
+          "caseSensitive": false
+        },
+        "toolsMatch": {
+          "expect": "absent",
+          "maxCount": 0
+        },
+        "budgetMatch": {
+          "maxTokens": 8192
+        },
+        "reasoningMatch": {
+          "expect": "any"
+        },
+        "action": {
+          "tag": "title-generation",
+          "splitSession": true
+        }
       }
     }
   },

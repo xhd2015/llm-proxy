@@ -480,6 +480,35 @@ func TestValidateSessionsConfig(t *testing.T) {
 		{"blank user", &configSessions{Dump: &configSessionsDump{UsersWhitelist: map[string]bool{" ": true}}}, true},
 		{"padded user", &configSessions{Dump: &configSessionsDump{UsersWhitelist: map[string]bool{" alice": true}}}, true},
 		{"ordinary", &configSessions{Dump: &configSessionsDump{UsersWhitelist: map[string]bool{"alice": true}}}, false},
+		{"title gen off", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{}}}, false},
+		{"title gen enabled with nothing to match", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{Enabled: true}}}, true},
+		{"title gen prompt only", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, PromptMatch: &configPromptMatch{Patterns: []string{"title"}},
+		}}}, false},
+		{"title gen tools only", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, ToolsMatch: &configToolsMatch{},
+		}}}, false},
+		{"title gen bad mode", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, PromptMatch: &configPromptMatch{Mode: "some", Patterns: []string{"t"}},
+		}}}, true},
+		{"title gen empty pattern", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, PromptMatch: &configPromptMatch{Patterns: []string{"  "}},
+		}}}, true},
+		{"title gen bad expect", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, ToolsMatch: &configToolsMatch{Expect: "maybe"},
+		}}}, true},
+		{"title gen negative maxCount", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, ToolsMatch: &configToolsMatch{MaxCount: intPtr(-1)},
+		}}}, true},
+		{"title gen names with absent", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, ToolsMatch: &configToolsMatch{Expect: "absent", Names: []string{"bash"}},
+		}}}, true},
+		{"title gen negative budget", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, BudgetMatch: &configBudgetMatch{MaxTokens: -1}, PromptMatch: &configPromptMatch{Patterns: []string{"t"}},
+		}}}, true},
+		{"title gen bad reasoning", &configSessions{Dump: &configSessionsDump{TitleGenRecognition: &configTitleGenRecognition{
+			Enabled: true, ReasoningMatch: &configReasoningMatch{Expect: "sometimes"}, PromptMatch: &configPromptMatch{Patterns: []string{"t"}},
+		}}}, true},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

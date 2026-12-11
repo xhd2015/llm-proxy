@@ -20,6 +20,7 @@ func validateSessionsConfig(config *configSessions) error {
 	}
 	dump := config.Dump
 	var failures []error
+	failures = append(failures, validateTitleGenRecognition(dump.TitleGenRecognition)...)
 	if dump.MaxMessageBytes < 0 {
 		failures = append(failures, fmt.Errorf("sessions.dump.maxMessageBytes: must not be negative"))
 	}
@@ -42,6 +43,60 @@ func validateSessionsConfig(config *configSessions) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// validateTitleGenRecognition checks a title-generation block.
+//
+// The rejections are all about a configuration that looks enabled but can never
+// match: silence would leave an operator believing the split works while every
+// title request keeps landing in the conversation journal.
+func validateTitleGenRecognition(config *configTitleGenRecognition) []error {
+	if config == nil || !config.Enabled {
+		return nil
+	}
+	var failures []error
+	prompt := config.PromptMatch
+	tools := config.ToolsMatch
+	hasPatterns := prompt != nil && len(prompt.Patterns) > 0
+	if !hasPatterns && tools == nil {
+		failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition: enabled, but neither promptMatch.patterns nor toolsMatch is set, so nothing can match"))
+	}
+	if prompt != nil {
+		switch prompt.Mode {
+		case "", "any", "all":
+		default:
+			failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition.promptMatch.mode: %q is not \"any\" or \"all\"", prompt.Mode))
+		}
+		for index, pattern := range prompt.Patterns {
+			if strings.TrimSpace(pattern) == "" {
+				failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition.promptMatch.patterns[%d]: must not be empty", index))
+			}
+		}
+	}
+	if tools != nil {
+		switch tools.Expect {
+		case "", "absent", "present":
+		default:
+			failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition.toolsMatch.expect: %q is not \"absent\" or \"present\"", tools.Expect))
+		}
+		if tools.MaxCount != nil && *tools.MaxCount < 0 {
+			failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition.toolsMatch.maxCount: must not be negative"))
+		}
+		if tools.Expect == "absent" && len(tools.Names) > 0 {
+			failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition.toolsMatch.names: only meaningful with expect \"present\"; an absent rule requires no tools"))
+		}
+	}
+	if budget := config.BudgetMatch; budget != nil && budget.MaxTokens < 0 {
+		failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition.budgetMatch.maxTokens: must not be negative"))
+	}
+	if reasoning := config.ReasoningMatch; reasoning != nil {
+		switch reasoning.Expect {
+		case "", "any", "present", "absent":
+		default:
+			failures = append(failures, fmt.Errorf("sessions.dump.titleGenRecognition.reasoningMatch.expect: %q is not \"any\", \"present\", or \"absent\"", reasoning.Expect))
+		}
+	}
+	return failures
 }
 
 // sessionsDumpWarnings reports a dump block that enables nothing. It is a
@@ -93,7 +148,72 @@ func sessionsOptionsFor(config proxyConfig) sessions.Options {
 		UsersWhitelist:  whitelist,
 		MaxMessageBytes: dump.MaxMessageBytes,
 		MaxSessionBytes: dump.MaxSessionBytes,
+		TitleGen:        titleGenRuleFor(dump.TitleGenRecognition),
 	}
+}
+
+// titleGenRuleFor translates a title-generation block into the rule the sessions
+// package applies. Nil means recognition is off.
+//
+// Defaults live here rather than in the sessions package: the zero value of a
+// settings struct must mean "not configured", so the decisions about what an
+// omitted field means belong with the configuration surface.
+func titleGenRuleFor(config *configTitleGenRecognition) *sessions.TitleGenRule {
+	if config == nil || !config.Enabled {
+		return nil
+	}
+	rule := &sessions.TitleGenRule{
+		Tag:          "title-generation",
+		SplitSession: true,
+	}
+	if prompt := config.PromptMatch; prompt != nil && len(prompt.Patterns) > 0 {
+		rule.Prompt = &sessions.PromptMatch{
+			All:           prompt.Mode == "all",
+			Patterns:      append([]string(nil), prompt.Patterns...),
+			System:        boolOr(prompt.MatchSystem, true),
+			Messages:      boolOr(prompt.MatchMessages, true),
+			CaseSensitive: prompt.CaseSensitive,
+		}
+	}
+	if tools := config.ToolsMatch; tools != nil {
+		rule.Tools = &sessions.ToolsMatch{
+			Present:  tools.Expect == "present",
+			MaxCount: intOr(tools.MaxCount, 0),
+			Names:    append([]string(nil), tools.Names...),
+		}
+	}
+	if budget := config.BudgetMatch; budget != nil && budget.MaxTokens > 0 {
+		rule.Budget = &sessions.BudgetMatch{MaxTokens: budget.MaxTokens}
+	}
+	if reasoning := config.ReasoningMatch; reasoning != nil {
+		switch reasoning.Expect {
+		case "present", "absent":
+			rule.Reasoning = &sessions.ReasoningMatch{Expect: reasoning.Expect}
+		}
+	}
+	if action := config.Action; action != nil {
+		if tag := strings.TrimSpace(action.Tag); tag != "" {
+			rule.Tag = tag
+		}
+		rule.SplitSession = boolOr(action.SplitSession, true)
+	}
+	return rule
+}
+
+// boolOr reads an optional bool, falling back when it is unset.
+func boolOr(value *bool, fallback bool) bool {
+	if value == nil {
+		return fallback
+	}
+	return *value
+}
+
+// intOr reads an optional int, falling back when it is unset.
+func intOr(value *int, fallback int) int {
+	if value == nil {
+		return fallback
+	}
+	return *value
 }
 
 // openSessionsDumper builds the dumper for the given options. A disabled option
