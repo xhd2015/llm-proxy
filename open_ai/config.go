@@ -65,6 +65,90 @@ type configSessionsDump struct {
 	MaxMessageBytes int `json:"maxMessageBytes,omitempty"`
 	// MaxSessionBytes caps one session's journal; 0 keeps it whole.
 	MaxSessionBytes int64 `json:"maxSessionBytes,omitempty"`
+	// TitleGenRecognition identifies a client's session-title requests so they
+	// can be filed as a child session instead of polluting the conversation.
+	// Absent means off: recognizing a request as something other than what the
+	// protocol says is opt-in.
+	TitleGenRecognition *configTitleGenRecognition `json:"titleGenRecognition,omitempty"`
+}
+
+// configTitleGenRecognition identifies session-title requests by request shape.
+//
+// A client sends its title request through the same endpoint as a turn, with no
+// marker of its own, so the only evidence is the request itself: the prompt it
+// carries, the tools it omits, the budget it asks for. The conditions combine
+// with AND -- any one alone misfires, because a short turn can also omit tools
+// and a conversation can also mention "title".
+type configTitleGenRecognition struct {
+	// Enabled turns recognition on. Without patterns and without a tools rule
+	// there is nothing to match on, so validation rejects that combination.
+	Enabled bool `json:"enabled"`
+	// PromptMatch looks for the client's own wording (signal B).
+	PromptMatch *configPromptMatch `json:"promptMatch,omitempty"`
+	// ToolsMatch states whether a title request carries tools (signal A).
+	ToolsMatch *configToolsMatch `json:"toolsMatch,omitempty"`
+	// BudgetMatch bounds the output budget a title request asks for.
+	BudgetMatch *configBudgetMatch `json:"budgetMatch,omitempty"`
+	// ReasoningMatch states whether a title request asks for reasoning. It stays
+	// "any" by default: clients turn reasoning on for ordinary turns too, so the
+	// signal is weaker than the other three.
+	ReasoningMatch *configReasoningMatch `json:"reasoningMatch,omitempty"`
+	// Action decides how a recognised request is stored.
+	Action *configTitleGenAction `json:"action,omitempty"`
+}
+
+// configPromptMatch is a substring match over the prompt a request carries.
+//
+// Substring, not regular expression: a title prompt is one sentence of natural
+// language, so a regex buys nothing and can be wrong in ways an auditor cannot
+// see. A future need for more power can add an explicit flag.
+type configPromptMatch struct {
+	// Mode is "any" (one pattern is enough) or "all". Default "any".
+	Mode string `json:"mode,omitempty"`
+	// Patterns are the substrings to look for.
+	Patterns []string `json:"patterns,omitempty"`
+	// MatchSystem searches the system prompt (instructions). Default true.
+	MatchSystem *bool `json:"matchSystem,omitempty"`
+	// MatchMessages searches the conversation's text. Default true.
+	MatchMessages *bool `json:"matchMessages,omitempty"`
+	// CaseSensitive makes the search case-sensitive. Default false.
+	CaseSensitive bool `json:"caseSensitive,omitempty"`
+}
+
+// configToolsMatch states the tools a matching request must carry.
+type configToolsMatch struct {
+	// Expect is "absent" or "present". Default "absent".
+	Expect string `json:"expect,omitempty"`
+	// MaxCount bounds how many tools an "absent" request may still carry.
+	// Default 0, meaning none at all.
+	MaxCount *int `json:"maxCount,omitempty"`
+	// Names lists tools a "present" request must include.
+	Names []string `json:"names,omitempty"`
+}
+
+// configBudgetMatch bounds the output budget a matching request asks for.
+type configBudgetMatch struct {
+	// MaxTokens is the largest max_tokens/max_output_tokens accepted. 0 disables
+	// the check.
+	MaxTokens int `json:"maxTokens,omitempty"`
+}
+
+// configReasoningMatch states whether a matching request asks for reasoning.
+type configReasoningMatch struct {
+	// Expect is "any", "present", or "absent". Default "any".
+	Expect string `json:"expect,omitempty"`
+}
+
+// configTitleGenAction decides where a recognised request is stored.
+type configTitleGenAction struct {
+	// Tag names the request kind recorded on the round. Default
+	// "title-generation".
+	Tag string `json:"tag,omitempty"`
+	// SplitSession files the request under <session>/title-gen/ as a child
+	// session. Default true: recognising a title request without separating it
+	// leaves the conversation journal as it was, which is the problem the
+	// recognition exists to solve.
+	SplitSession *bool `json:"splitSession,omitempty"`
 }
 
 type configModelListing struct {

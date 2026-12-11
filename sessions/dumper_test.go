@@ -65,7 +65,7 @@ func countMessages(records []line) int {
 
 // journalPathFor returns the journal path a dumper writes for a session.
 func journalPathFor(dir, user, session string) string {
-	return resolveJournalPath(dir, user, session)
+	return resolveJournalPath(dir, user, session, "")
 }
 
 // responsesRequest builds a Responses request with the given user/assistant
@@ -587,7 +587,7 @@ func TestResolveJournalPathStaysInsideTheRoot(t *testing.T) {
 		{"a/b", "c/d"},
 	}
 	for _, pair := range sessions {
-		path := resolveJournalPath(root, pair.user, pair.session)
+		path := resolveJournalPath(root, pair.user, pair.session, "")
 		relative, err := filepath.Rel(root, path)
 		if err != nil {
 			t.Fatal(err)

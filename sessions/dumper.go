@@ -44,6 +44,9 @@ type Options struct {
 	Now func() time.Time
 	// StateLimit bounds the in-memory alignment cache; 0 uses the default.
 	StateLimit int
+	// TitleGen recognises a client's title requests so they can be filed as a
+	// child session. Nil disables recognition, which is the default.
+	TitleGen *TitleGenRule
 }
 
 // Dumper writes conversation journals. It is safe for concurrent use: requests
@@ -54,6 +57,7 @@ type Dumper struct {
 	usersWhitelist  map[string]bool
 	maxMessageBytes int
 	maxSessionBytes int64
+	titleGen        *TitleGenRule
 	now             func() time.Time
 	stateLimit      int
 
@@ -102,6 +106,7 @@ func New(opts Options) *Dumper {
 		usersWhitelist:  whitelist,
 		maxMessageBytes: opts.MaxMessageBytes,
 		maxSessionBytes: opts.MaxSessionBytes,
+		titleGen:        opts.TitleGen,
 		now:             now,
 		stateLimit:      limit,
 		states:          map[string]*sessionState{},
@@ -151,6 +156,13 @@ type Round struct {
 	protocol      string
 
 	capture *Capture
+	// scope names the child session this round belongs to, or "" for the
+	// conversation itself. A recognised title request writes under TitleGenScope
+	// so its own history never enters the conversation's alignment.
+	scope string
+	// requestKind tags a round that recognition identified without splitting the
+	// session, so a reader still learns what the request was.
+	requestKind string
 	// requestBytes and requestHash describe the original client body.
 	requestBytes int
 	requestHash  string
@@ -186,18 +198,51 @@ func (d *Dumper) Begin(user, session, protocol string, request map[string]any, b
 	if at.IsZero() {
 		at = d.now()
 	}
+	shape := parseRequest(protocol, request)
+	// Recognition runs before the round is built so the scope decides the paths
+	// and the state slot from the first write.
+	scope, kind := "", ""
+	if d.titleGen != nil && d.titleGen.matches(shape) {
+		kind = d.titleGen.Tag
+		if d.titleGen.SplitSession {
+			scope = TitleGenScope
+		}
+	}
 	return &Round{
 		dumper:       d,
 		user:         key,
 		session:      trimmedSession,
+		scope:        scope,
+		requestKind:  kind,
 		at:           at,
 		number:       at.Format("20060102T150405.000"),
-		shape:        parseRequest(protocol, request),
+		shape:        shape,
 		requestBytes: len(body),
 		requestHash:  bodyDigest(body),
 		requestBody:  append([]byte(nil), body...),
 		capture:      newCapture(protocol),
 	}
+}
+
+// sessionName is the name this round's own directory records: the session id for
+// the conversation, the scope for a child session.
+func (r *Round) sessionName() string {
+	if r == nil {
+		return ""
+	}
+	if r.scope != "" {
+		return r.scope
+	}
+	return r.session
+}
+
+// parentSession names the session this round belongs to, empty for the
+// conversation itself.
+func (r *Round) parentSession() string {
+	if r == nil || r.scope == "" {
+		return ""
+	}
+	return r.session
 }
 
 // Session reports the session id this round writes to.
@@ -283,12 +328,12 @@ func (r *Round) Finish() {
 
 // finish is the write path: read state, diff, append, record.
 func (d *Dumper) finish(round *Round, assistant []Message) {
-	state := d.stateFor(round.user, round.session)
+	state := d.stateFor(round.user, round.session, round.scope)
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
 	if !state.loaded {
-		loaded, err := readJournal(resolveJournalPath(d.dir, round.user, round.session))
+		loaded, err := readJournal(resolveJournalPath(d.dir, round.user, round.session, round.scope))
 		if err != nil {
 			d.warn("read", round, err)
 		}
@@ -394,7 +439,7 @@ func (d *Dumper) writePayload(round *Round) error {
 	if len(round.responseBody) == 0 && len(round.responseHeaders) == 0 {
 		return nil
 	}
-	dir := filepath.Join(d.dir, segment(round.user), segment(round.session), "rounds", segment(round.number))
+	dir := filepath.Join(sessionDir(d.dir, round.user, round.session, round.scope), "rounds", segment(round.number))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -495,7 +540,7 @@ func (d *Dumper) writeJournal(round *Round, state *sessionState, lines []line) e
 	if len(lines) == 0 {
 		return nil
 	}
-	path := resolveJournalPath(d.dir, round.user, round.session)
+	path := resolveJournalPath(d.dir, round.user, round.session, round.scope)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -540,12 +585,14 @@ func (d *Dumper) writeRound(round *Round, plan plan, assistantSeqs []int, append
 		Round:          round.number,
 		At:             round.at.Format(TimeLayout),
 		User:           round.user,
-		Session:        round.session,
+		Session:        round.sessionName(),
+		ParentSession:  round.parentSession(),
 		ClientModel:    round.clientModel,
 		Provider:       round.provider,
 		ProviderModel:  round.providerModel,
 		Protocol:       round.protocol,
 		Status:         round.status,
+		RequestKind:    round.requestKind,
 		Stream:         round.streamed,
 		RequestBytes:   round.requestBytes,
 		RequestSHA256:  round.requestHash,
@@ -561,7 +608,7 @@ func (d *Dumper) writeRound(round *Round, plan plan, assistantSeqs []int, append
 		record.RewindCommon = plan.rewind.common
 		record.RewindPrevLen = plan.rewind.prevLen
 	}
-	path := filepath.Join(d.dir, segment(round.user), segment(round.session), "rounds.jsonl")
+	path := filepath.Join(sessionDir(d.dir, round.user, round.session, round.scope), "rounds.jsonl")
 	encoded, err := record.encode()
 	if err != nil {
 		return
@@ -573,16 +620,24 @@ func (d *Dumper) writeRound(round *Round, plan plan, assistantSeqs []int, append
 
 // ensureSessionFile writes session.json once, so a later reader knows which user
 // and session the directory belongs to without decoding the path.
+//
+// A child session declares its parent and role, which is what makes the nesting
+// on disk mean something a reader can act on rather than an unexplained
+// subdirectory.
 func (d *Dumper) ensureSessionFile(dir string, round *Round) error {
 	path := filepath.Join(dir, "session.json")
 	if _, err := os.Stat(path); err == nil {
 		return nil
 	}
 	header := sessionHeader{
-		Schema:    1,
+		Schema:    sessionSchema,
 		User:      round.user,
-		Session:   round.session,
+		Session:   round.sessionName(),
 		CreatedAt: round.at.Format(TimeLayout),
+	}
+	if round.scope != "" {
+		header.Parent = round.session
+		header.Role = TitleGenRole
 	}
 	encoded, err := json.MarshalIndent(header, "", "  ")
 	if err != nil {
@@ -601,11 +656,24 @@ func (d *Dumper) ensureSessionFile(dir string, round *Round) error {
 	return err
 }
 
+// sessionSchema is the session.json layout version.
+//
+// 2 added parent and role, so a child session can name the session it belongs
+// to. A reader that only understands 1 still finds every file it needs; it just
+// cannot tell a child from a root on its own.
+const sessionSchema = 2
+
 // sessionHeader is the immutable session.json payload.
 type sessionHeader struct {
-	Schema    int    `json:"schema"`
-	User      string `json:"user"`
-	Session   string `json:"session"`
+	Schema int    `json:"schema"`
+	User   string `json:"user"`
+	// Session is this session's own name, not a path: a child records
+	// TitleGenScope and names its parent separately.
+	Session string `json:"session"`
+	// Parent names the session this one belongs to; empty for a root session.
+	Parent string `json:"parent,omitempty"`
+	// Role says why a child session exists, empty for the conversation itself.
+	Role      string `json:"role,omitempty"`
 	CreatedAt string `json:"createdAt"`
 }
 
@@ -629,9 +697,14 @@ type roundRecord struct {
 	AssistantSeqs  []int  `json:"assistantSeqs,omitempty"`
 	Instructions   bool   `json:"instructions,omitempty"`
 	SettingsChange bool   `json:"settingsChange,omitempty"`
-	Rewind         string `json:"rewind,omitempty"`
-	RewindCommon   int    `json:"rewindCommon,omitempty"`
-	RewindPrevLen  int    `json:"rewindPrevLen,omitempty"`
+	// ParentSession names the session a child round belongs to.
+	ParentSession string `json:"parentSession,omitempty"`
+	// RequestKind tags a round recognition identified, so a reader learns what
+	// the request was even when the session was not split.
+	RequestKind   string `json:"requestKind,omitempty"`
+	Rewind        string `json:"rewind,omitempty"`
+	RewindCommon  int    `json:"rewindCommon,omitempty"`
+	RewindPrevLen int    `json:"rewindPrevLen,omitempty"`
 }
 
 func (r roundRecord) encode() ([]byte, error) {
@@ -644,8 +717,8 @@ func (r roundRecord) encode() ([]byte, error) {
 
 // stateFor returns the session's state slot, evicting the oldest when the cache
 // is full. An evicted session simply re-reads its journal on the next request.
-func (d *Dumper) stateFor(user, session string) *sessionState {
-	key := user + "\x00" + session
+func (d *Dumper) stateFor(user, session, scope string) *sessionState {
+	key := user + "\x00" + session + "\x00" + scope
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if state, ok := d.states[key]; ok {
