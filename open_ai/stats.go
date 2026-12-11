@@ -43,7 +43,14 @@ func openStatsRecorder(opts StatsOptions) *stats.Recorder {
 // Close releases the stats sink. It is safe to call more than once and on a
 // handler without one.
 func (h *configHandler) Close() error {
-	if h == nil || h.stats == nil {
+	if h == nil {
+		return nil
+	}
+	if h.sessions != nil {
+		_ = h.sessions.Close()
+		h.sessions = nil
+	}
+	if h.stats == nil {
 		return nil
 	}
 	recorder := h.stats
