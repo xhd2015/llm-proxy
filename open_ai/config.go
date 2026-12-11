@@ -24,6 +24,7 @@ import (
 	"github.com/xhd2015/llm-proxy/pkgs/anthropicthinking"
 	"github.com/xhd2015/llm-proxy/pkgs/modelcatalog"
 	"github.com/xhd2015/llm-proxy/quota"
+	"github.com/xhd2015/llm-proxy/sessions"
 	"github.com/xhd2015/llm-proxy/stats"
 )
 
@@ -33,7 +34,10 @@ type proxyConfig struct {
 	ModelListing *configModelListing `json:"modelListing,omitempty"`
 	// Stats turns per-round token statistics on. A missing block means on: the
 	// dashboard is the only consumer, and cost is one bounded queue.
-	Stats     *configStats     `json:"stats,omitempty"`
+	Stats *configStats `json:"stats,omitempty"`
+	// Sessions dumps the conversation behind proxied requests. A missing block
+	// means off: an audit trail is opt-in, unlike the dashboard.
+	Sessions  *configSessions  `json:"sessions,omitempty"`
 	Providers []configProvider `json:"providers"`
 	Models    []configModel    `json:"models"`
 }
@@ -42,6 +46,25 @@ type proxyConfig struct {
 type configStats struct {
 	Enabled *bool  `json:"enabled,omitempty"`
 	Dir     string `json:"dir,omitempty"`
+}
+
+// configSessions configures the conversation dump.
+type configSessions struct {
+	Dump *configSessionsDump `json:"dump,omitempty"`
+}
+
+// configSessionsDump names who is dumped and where.
+type configSessionsDump struct {
+	// Dir is the dump root, one directory per user and session. Empty means
+	// sessions.DefaultDir when a whitelist entry enables dumping.
+	Dir string `json:"dir,omitempty"`
+	// UsersWhitelist maps a user to whether that user's traffic is dumped. An
+	// empty identity is filed under "default"; a "*" entry dumps everyone.
+	UsersWhitelist map[string]bool `json:"usersWhitelist,omitempty"`
+	// MaxMessageBytes caps one stored message; 0 keeps it whole.
+	MaxMessageBytes int `json:"maxMessageBytes,omitempty"`
+	// MaxSessionBytes caps one session's journal; 0 keeps it whole.
+	MaxSessionBytes int64 `json:"maxSessionBytes,omitempty"`
 }
 
 type configModelListing struct {
@@ -164,6 +187,7 @@ func inspectProxyConfigBytes(data []byte) (proxyConfig, []effectiveRoute, []conf
 		}
 	}
 	diagnostics = append(diagnostics, credentialSelectionWarnings(config)...)
+	diagnostics = append(diagnostics, sessionsDumpWarnings(config.Sessions)...)
 	sort.SliceStable(diagnostics, func(i, j int) bool {
 		if diagnostics[i].path != diagnostics[j].path {
 			return diagnostics[i].path < diagnostics[j].path
@@ -177,6 +201,9 @@ func normalizeProxyConfig(config proxyConfig) proxyConfig {
 	config.Log = pathfmt.Expand(config.Log)
 	if config.Stats != nil {
 		config.Stats.Dir = pathfmt.Expand(config.Stats.Dir)
+	}
+	if config.Sessions != nil && config.Sessions.Dump != nil {
+		config.Sessions.Dump.Dir = pathfmt.Expand(config.Sessions.Dump.Dir)
 	}
 	for i := range config.Providers {
 		config.Providers[i].Home = pathfmt.Expand(config.Providers[i].Home)
@@ -303,6 +330,9 @@ func validateProxyConfig(config proxyConfig) ([]effectiveRoute, error) {
 	}
 	if len(config.Providers) == 0 {
 		failures = append(failures, fmt.Errorf("providers: must not be empty"))
+	}
+	if err := validateSessionsConfig(config.Sessions); err != nil {
+		failures = append(failures, err)
 	}
 	dynamic, listingErr := validateModelListing(config)
 	if listingErr != nil {
@@ -692,6 +722,9 @@ func startConfigProxy(path string) error {
 	if handler.stats != nil {
 		fmt.Printf("Stats: %s\n", statsDirFor(config))
 	}
+	if handler.sessions != nil {
+		fmt.Printf("Sessions dump: %s (users: %s)\n", sessionsDumpDir(config), strings.Join(sessionsDumpUsers(config), ", "))
+	}
 	// The editor is served by this process when the address is local, so print
 	// the URLs once instead of making the reader guess them.
 	if listenIsLoopback(config.Listen) {
@@ -760,6 +793,10 @@ type configHandler struct {
 	// stats records one event per round. Nil when stats are disabled.
 	stats *stats.Recorder
 
+	// sessions dumps conversations for whitelisted users. Nil when dumping is
+	// off, which is the default.
+	sessions *sessions.Dumper
+
 	// commandCodePools backs GET /v1/accounts; one shared pool per provider.
 	commandCodePools []*commandcode.AccountPool
 	// quotaPools backs the OpenCode Go accounts in GET /v1/accounts.
@@ -784,8 +821,9 @@ func newConfigHandler(config proxyConfig, routes []effectiveRoute, logger *logut
 	}
 	h := &configHandler{
 		routes: make(map[string]effectiveHandlerRoute, len(routes)), models: routes, endpoint: endpoint,
-		stats:  openStatsRecorder(statsOptionsFor(config)),
-		config: config, logger: logger, status: seedListingStatus(config), warming: dynamicListing,
+		stats:    openStatsRecorder(statsOptionsFor(config)),
+		sessions: openSessionsDumper(sessionsOptionsFor(config)),
+		config:   config, logger: logger, status: seedListingStatus(config), warming: dynamicListing,
 		listingDone: listingDone, staleRoutes: map[string]staleRoute{}, modelOwners: map[string]string{},
 		providerRuns: map[string]*providerRefreshCall{}, lastDemand: map[string]time.Time{},
 		startedAt: time.Now(), wake: make(chan struct{}, 1),
@@ -1217,6 +1255,14 @@ func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown model", http.StatusNotFound)
 		return
 	}
+	// The dump starts before the request is rewritten below. body is still the
+	// client's own bytes and request still holds the model and thinking the
+	// caller sent; recording the rewritten body would attribute the proxy's
+	// edits to the user. The deferred finish runs after the response is
+	// complete, so the write stays off the client's critical path.
+	dump := h.beginSessionsDump(r, entry.route, protocol, request, body, arrival)
+	defer dump.finish()
+	dump.noteRoute(entry.route, protocol)
 	request["model"] = entry.route.providerModelName
 	if protocol == "anthropic-messages" {
 		forceAdaptive := entry.route.compat["forceAdaptiveThinking"] ||
@@ -1242,7 +1288,7 @@ func (h *configHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// body has no trailing newline, so only the finish step sees its usage.
 	sniffed := stats.WrapResponseWriter(w, statsRound(record), statsForProtocol(protocol, r.URL.Path))
 	defer stats.FinishResponse(sniffed)
-	entry.handler.ServeHTTP(sniffed, r)
+	entry.handler.ServeHTTP(wrapSessionsWriter(sniffed, dump), r)
 }
 
 // statsRound exposes the record's round to the writer wrapper without letting

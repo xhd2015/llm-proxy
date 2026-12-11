@@ -4,6 +4,14 @@
   "stats": {
     "dir": "~/.llm-proxy/stats"
   },
+  "sessions": {
+    "dump": {
+      "dir": "~/.llm-proxy/sessions-dump",
+      "usersWhitelist": {
+        "xhw404-cq": true
+      }
+    }
+  },
   "providers": [
     {
       "name": "commandcode",
