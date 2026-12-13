@@ -87,9 +87,13 @@ func (t *quotaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		clone := req.Clone(req.Context())
 		clone.Header = req.Header.Clone()
 		clone.Header.Set("Authorization", "Bearer "+token)
-		if attempt > 0 && t.runtime.sessionHeader != "" {
-			clone.Header.Del(t.runtime.sessionHeader)
-		}
+		// The session header travels with every attempt. It names the CLIENT's
+		// conversation, not the account serving it, so switching accounts has no
+		// reason to hide it -- and removing it is not a harmless tidy-up: the
+		// opencode Go endpoint treats it as required routing input and answers
+		// 400 "Request is missing x-opencode-session" instead of reading the
+		// request. That turned "the first account hit its limit, try the next"
+		// into a failure the caller could only see as a malformed request.
 		if req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {

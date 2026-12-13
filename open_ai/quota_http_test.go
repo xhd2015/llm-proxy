@@ -27,11 +27,17 @@ func (s *staticQuotaSource) Fetch(_ context.Context, account agentquota.AccountR
 
 func TestQuotaTransportFailsOverAndKeepsSession(t *testing.T) {
 	var served []string
+	// The session header each attempt carried. "KeepsSession" in this test's name
+	// is precisely what went unasserted: the failover used to delete it on every
+	// attempt after the first, and opencode's Go endpoint answers that with
+	// `400 MissingSessionID` instead of serving the request.
+	var sessions []string
 	var mu sync.Mutex
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		mu.Lock()
 		served = append(served, token)
+		sessions = append(sessions, r.Header.Get("x-opencode-session"))
 		mu.Unlock()
 		if token == "token-a" {
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -89,9 +95,20 @@ func TestQuotaTransportFailsOverAndKeepsSession(t *testing.T) {
 	}
 	mu.Lock()
 	got := strings.Join(served, ",")
+	gotSessions := append([]string(nil), sessions...)
 	mu.Unlock()
 	if got != "token-a,token-b" {
 		t.Fatalf("served = %s", got)
+	}
+	// Every attempt, including the failover one, presents the client's session.
+	if len(gotSessions) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(gotSessions))
+	}
+	for index, session := range gotSessions {
+		if session != "session-1" {
+			t.Fatalf("attempt %d carried session header %q, want %q; a failover must not "+
+				"strip the client's session", index, session, "session-1")
+		}
 	}
 	if !pool.AccountParked("a") {
 		t.Fatal("quota refusal did not park the first account")
