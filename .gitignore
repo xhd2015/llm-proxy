@@ -6,6 +6,8 @@
 *.bin
 *.a
 *.exe
+.build*
+.tmp*
 
 # the binary
 /llm-proxy
