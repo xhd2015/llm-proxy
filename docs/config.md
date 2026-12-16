@@ -134,6 +134,8 @@ still selects the upstream effort. `protocol=openai-responses` with
 `protocolAdapter: "anthropic2openai"` fails validation. Variants inherit the
 adapter when omitted and may override it.
 
+For Command Code routes, the proxy emits each tool call once the upstream sends its final name and arguments. The name must match a tool in the request and the arguments must be a JSON object. An invalid or incomplete call returns an Anthropic `api_error` with `error.code: "INVALID_TOOL_ARGUMENTS"`. If the model reaches its output limit before completing a call, the response omits that partial call and ends with `max_tokens`.
+
 Native `/v1/messages` requests that send `thinking.type=enabled` are rewritten
 to `thinking.type=adaptive` plus `output_config.effort` when the model requires
 adaptive thinking (Claude 5 / Opus 5 family, or `compat.forceAdaptiveThinking`).

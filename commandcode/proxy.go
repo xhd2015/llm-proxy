@@ -347,9 +347,9 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	msgID := newMessageID()
 	if !req.Stream {
 		sink := &messageSink{adjustUsageForDSH: h.opts.AdjustUsageForDSH[req.Model]}
-		if err := decodeAlpha(resp.Body, sink); err != nil {
+		if err := decodeAlpha(resp.Body, sink, alphaReq.Params.Tools); err != nil {
 			h.logf("Error: %v", err)
-			writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+			writeAnthropicJSONError(w, http.StatusBadGateway, alphaStreamFailure(err))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -364,9 +364,9 @@ func (h *handler) messages(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	sink := newSSESink(w, req.Model, msgID, coalesceThinkingDeltas(req.Thinking, h.opts.NoCoalesceThinking), h.opts.AdjustUsageForDSH[req.Model])
-	if err := decodeAlpha(resp.Body, sink); err != nil {
+	if err := decodeAlpha(resp.Body, sink, alphaReq.Params.Tools); err != nil {
 		h.logf("Stream error: %v", err)
-		writeAnthropicStreamError(w, "api_error", err.Error())
+		writeAnthropicStreamError(w, alphaStreamFailure(err))
 		return
 	}
 	h.logf("Stream complete, Duration: %s", time.Since(start))

@@ -2,6 +2,7 @@ package commandcode
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -69,23 +70,38 @@ func translateUpstreamError(status int, body []byte, version string) *upstreamEr
 	return &upstreamError{Status: status, Type: anthropicErrorType(status), Message: message}
 }
 
-// writeAnthropicError writes a non-streaming Anthropic error response.
-func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"type":  "error",
-		"error": map[string]any{"type": errType, "message": message},
-	})
+type anthropicErrorDetail struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Code    string `json:"code,omitempty"`
 }
 
-// writeAnthropicStreamError reports a failure that happened after the SSE
-// response had already started.
-func writeAnthropicStreamError(w http.ResponseWriter, errType, message string) {
-	data, _ := json.Marshal(map[string]any{
-		"type":  "error",
-		"error": map[string]any{"type": errType, "message": message},
-	})
+type anthropicErrorEnvelope struct {
+	Type  string               `json:"type"`
+	Error anthropicErrorDetail `json:"error"`
+}
+
+func alphaStreamFailure(err error) anthropicErrorDetail {
+	failure := anthropicErrorDetail{Type: "api_error", Message: err.Error()}
+	if errors.Is(err, errInvalidToolCall) {
+		failure.Code = "INVALID_TOOL_ARGUMENTS"
+	}
+	return failure
+}
+
+func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
+	writeAnthropicJSONError(w, status, anthropicErrorDetail{Type: errType, Message: message})
+}
+
+func writeAnthropicJSONError(w http.ResponseWriter, status int, failure anthropicErrorDetail) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(anthropicErrorEnvelope{Type: "error", Error: failure})
+}
+
+// writeAnthropicStreamError terminates a response whose SSE headers were sent.
+func writeAnthropicStreamError(w http.ResponseWriter, failure anthropicErrorDetail) {
+	data, _ := json.Marshal(anthropicErrorEnvelope{Type: "error", Error: failure})
 	fmt.Fprintf(w, "event: error\ndata: %s\n\n", data)
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()

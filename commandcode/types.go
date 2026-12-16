@@ -207,13 +207,11 @@ type alphaEvent struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
 
-	// tool-input-start / tool-input-delta / tool-input-end
-	ToolName string `json:"toolName"`
-	Delta    string `json:"delta"`
-
 	// tool-call
 	ToolCallID string          `json:"toolCallId"`
+	ToolName   string          `json:"toolName"`
 	Input      json.RawMessage `json:"input"`
+	Invalid    bool            `json:"invalid"`
 
 	// finish-step / finish
 	FinishReason    string          `json:"finishReason"`

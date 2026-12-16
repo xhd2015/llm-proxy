@@ -2,6 +2,7 @@ package commandcode
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -20,15 +21,15 @@ import (
 // keeps the TUI cadence similar without splitting a single oversized delta.
 const thinkingFlushRunes = 80
 
-// alphaSink consumes decoded /alpha/generate stream parts. Text, thinking, and
-// tool-call parts are delivered in arrival order; finished is called exactly once.
+var errInvalidToolCall = errors.New("invalid upstream tool call")
+
+// alphaSink consumes decoded /alpha/generate stream parts. Tool calls are
+// delivered once their final input is available. finished marks success.
 type alphaSink interface {
 	thinkingStart(id string) error
 	thinkingDelta(id, text string) error
 	thinkingEnd(id string) error
 	textDelta(text string) error
-	toolStart(id, name string) error
-	toolDelta(id, partialJSON string) error
 	toolCall(id, name string, input json.RawMessage) error
 	finished(stopReason string, usage usageInfo) error
 }
@@ -36,7 +37,12 @@ type alphaSink interface {
 // decodeAlpha reads the newline-delimited AI SDK stream parts and drives sink.
 // Reasoning parts become Anthropic thinking blocks: Command Code returns real
 // reasoning text but no signature, so the sinks synthesize one.
-func decodeAlpha(r io.Reader, sink alphaSink) error {
+func decodeAlpha(r io.Reader, sink alphaSink, tools []alphaTool) error {
+	toolNames := make(map[string]struct{}, len(tools))
+	for _, tool := range tools {
+		toolNames[tool.Name] = struct{}{}
+	}
+	pendingTools := make(map[string]struct{})
 	var (
 		sawToolCall bool
 		stopReason  string
@@ -72,18 +78,22 @@ func decodeAlpha(r io.Reader, sink alphaSink) error {
 							return err
 						}
 					}
-				case "tool-input-start":
-					sawToolCall = true
-					if err := sink.toolStart(ev.ID, ev.ToolName); err != nil {
-						return err
-					}
-				case "tool-input-delta":
-					if err := sink.toolDelta(ev.ID, ev.Delta); err != nil {
-						return err
-					}
+				case "tool-input-start", "tool-input-delta":
+					pendingTools[ev.ID] = struct{}{}
 				case "tool-call":
+					if ev.ToolCallID == "" {
+						return fmt.Errorf("%w: missing tool call ID", errInvalidToolCall)
+					}
+					if _, ok := toolNames[ev.ToolName]; !ok || ev.ToolName == "" {
+						return fmt.Errorf("%w: tool %q was not requested", errInvalidToolCall, ev.ToolName)
+					}
+					input := bytes.TrimSpace(ev.Input)
+					if ev.Invalid || len(input) == 0 || input[0] != '{' {
+						return fmt.Errorf("%w: arguments for %q must be a JSON object", errInvalidToolCall, ev.ToolName)
+					}
+					delete(pendingTools, ev.ToolCallID)
 					sawToolCall = true
-					if err := sink.toolCall(ev.ToolCallID, ev.ToolName, ev.Input); err != nil {
+					if err := sink.toolCall(ev.ToolCallID, ev.ToolName, input); err != nil {
 						return err
 					}
 				case "finish-step", "finish":
@@ -107,8 +117,13 @@ func decodeAlpha(r io.Reader, sink alphaSink) error {
 		}
 	}
 
-	if sawToolCall {
-		stopReason = "tool_use"
+	if stopReason != "max_tokens" {
+		if len(pendingTools) != 0 || (stopReason == "tool_use" && !sawToolCall) {
+			return fmt.Errorf("%w: stream ended without a complete tool call", errInvalidToolCall)
+		}
+		if sawToolCall {
+			stopReason = "tool_use"
+		}
 	}
 	if stopReason == "" {
 		stopReason = "end_turn"
@@ -212,7 +227,6 @@ type sseSink struct {
 	// thinkingSig is generated when a thinking block opens; Anthropic-shaped
 	// clients require the field on the block itself as well as in the delta.
 	thinkingSig string
-	openTools   map[string]int
 
 	// coalesce buffers thinking_delta and text_delta until thinkingFlushRunes
 	// or the open block closes. Used when the client sent display=summarized.
@@ -235,8 +249,7 @@ func newSSESink(w http.ResponseWriter, model, msgID string, coalesce, adjustUsag
 		openText:          -1,
 		openThinking:      -1,
 		adjustUsageForDSH: adjustUsageForDSH,
-		openTools:    map[string]int{},
-		coalesce:     coalesce,
+		coalesce:          coalesce,
 	}
 }
 
@@ -438,58 +451,10 @@ func (s *sseSink) textDelta(text string) error {
 	return nil
 }
 
-// toolStart closes any open thinking/text block first: stream parts may overlap
-// (tool-input-start can arrive before text-end), but Anthropic blocks must be
-// sequential.
-func (s *sseSink) toolStart(id, name string) error {
-	if err := s.ensureStarted(); err != nil {
-		return err
-	}
-	if err := s.closeThinking(); err != nil {
-		return err
-	}
-	if err := s.closeText(); err != nil {
-		return err
-	}
-	if _, ok := s.openTools[id]; ok {
-		return nil
-	}
-	index := s.nextIndex
-	s.nextIndex++
-	s.openTools[id] = index
-	return s.event("content_block_start", map[string]any{
-		"type":  "content_block_start",
-		"index": index,
-		"content_block": map[string]any{
-			"type": "tool_use", "id": id, "name": name, "input": map[string]any{},
-		},
-	})
-}
-
-func (s *sseSink) toolDelta(id, partialJSON string) error {
-	index, ok := s.openTools[id]
-	if !ok {
-		return nil
-	}
-	return s.event("content_block_delta", map[string]any{
-		"type":  "content_block_delta",
-		"index": index,
-		"delta": map[string]any{"type": "input_json_delta", "partial_json": partialJSON},
-	})
-}
-
 func (s *sseSink) toolCall(id, name string, input json.RawMessage) error {
 	if err := s.ensureStarted(); err != nil {
 		return err
 	}
-	if index, ok := s.openTools[id]; ok {
-		delete(s.openTools, id)
-		return s.event("content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": index,
-		})
-	}
-	// No deltas were streamed for this call; emit the whole input at once.
 	if err := s.closeThinking(); err != nil {
 		return err
 	}
@@ -506,9 +471,6 @@ func (s *sseSink) toolCall(id, name string, input json.RawMessage) error {
 		},
 	}); err != nil {
 		return err
-	}
-	if len(input) == 0 {
-		input = json.RawMessage(`{}`)
 	}
 	if err := s.event("content_block_delta", map[string]any{
 		"type":  "content_block_delta",
@@ -533,16 +495,6 @@ func (s *sseSink) finished(stopReason string, usage usageInfo) error {
 	if err := s.closeText(); err != nil {
 		return err
 	}
-	for id, index := range s.openTools {
-		delete(s.openTools, id)
-		if err := s.event("content_block_stop", map[string]any{
-			"type":  "content_block_stop",
-			"index": index,
-		}); err != nil {
-			return err
-		}
-	}
-
 	// Input tokens are only known once the upstream stream finishes, so they
 	// are reported on message_delta rather than message_start.
 	if s.adjustUsageForDSH {
@@ -621,20 +573,11 @@ func (s *messageSink) textDelta(text string) error {
 	return nil
 }
 
-// toolStart/toolDelta are ignored: tool-call carries the complete input, so
-// accumulating deltas would risk double-counting.
-func (s *messageSink) toolStart(string, string) error { return nil }
-func (s *messageSink) toolDelta(string, string) error { return nil }
-
 func (s *messageSink) toolCall(id, name string, input json.RawMessage) error {
 	s.flushThinking()
 	s.flushText()
-	var decoded any
-	if len(input) == 0 || json.Unmarshal(input, &decoded) != nil {
-		decoded = map[string]any{}
-	}
 	s.content = append(s.content, map[string]any{
-		"type": "tool_use", "id": id, "name": name, "input": decoded,
+		"type": "tool_use", "id": id, "name": name, "input": input,
 	})
 	return nil
 }

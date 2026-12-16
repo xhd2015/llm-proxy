@@ -230,7 +230,7 @@ func TestProxyStreamsAnthropicSSE(t *testing.T) {
 	_, upstream := newUpstream(t, http.StatusOK, realTranscript)
 	proxy := newTestProxy(t, upstream.URL)
 
-	resp, body := postMessages(t, proxy.URL, `{"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+	resp, body := postMessages(t, proxy.URL, `{"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"get_weather"}]}`)
 
 	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
 		t.Errorf("Content-Type = %q, want text/event-stream", ct)
@@ -241,6 +241,43 @@ func TestProxyStreamsAnthropicSSE(t *testing.T) {
 	}
 	if last := events[len(events)-1]; last.Event != "message_stop" {
 		t.Errorf("last event = %q, want message_stop", last.Event)
+	}
+}
+
+func TestProxyInvalidToolCallTerminatesResponse(t *testing.T) {
+	const finish = "{\"type\":\"finish\",\"finishReason\":\"tool-calls\"}\n"
+	for _, tc := range []struct {
+		name       string
+		transcript string
+	}{
+		{"missing final input", `{"type":"tool-input-start","id":"c1","toolName":"get_weather"}` + "\n"},
+		{"missing all tool events", ""},
+		{"unrequested tool", `{"type":"tool-call","toolCallId":"c1","toolName":"get_weather Faber","input":{}}` + "\n"},
+		{"absent arguments", `{"type":"tool-call","toolCallId":"c1","toolName":"get_weather"}` + "\n"},
+		{"non-object arguments", `{"type":"tool-call","toolCallId":"c1","toolName":"get_weather","input":[]}` + "\n"},
+		{"marked invalid", `{"type":"tool-call","toolCallId":"c1","toolName":"get_weather","input":{},"invalid":true}` + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, upstream := newUpstream(t, http.StatusOK, tc.transcript+finish)
+			proxy := newTestProxy(t, upstream.URL)
+			resp, body := postMessages(t, proxy.URL, `{"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"get_weather"}]}`)
+			events := parseSSE(t, body)
+			if resp.StatusCode != http.StatusOK || len(events) != 1 || events[0].Event != "error" {
+				t.Fatalf("got status %d and events %v, want only an SSE error", resp.StatusCode, events)
+			}
+			if failure := events[0].Data["error"].(map[string]any); failure["type"] != "api_error" || failure["code"] != "INVALID_TOOL_ARGUMENTS" {
+				t.Errorf("SSE error = %v, want api_error with INVALID_TOOL_ARGUMENTS", failure)
+			}
+
+			resp, body = postMessages(t, proxy.URL, `{"model":"m","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"get_weather"}]}`)
+			var failure anthropicErrorEnvelope
+			if err := json.Unmarshal([]byte(body), &failure); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusBadGateway || failure.Type != "error" || failure.Error.Type != "api_error" || failure.Error.Code != "INVALID_TOOL_ARGUMENTS" {
+				t.Errorf("got status %d and error %+v, want 502 with INVALID_TOOL_ARGUMENTS", resp.StatusCode, failure)
+			}
+		})
 	}
 }
 

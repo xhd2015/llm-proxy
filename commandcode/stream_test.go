@@ -41,6 +41,8 @@ const reasoningTranscript = `{"type":"reasoning-start","id":"r0"}
 {"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":10,"outputTokens":5}}
 `
 
+var testAlphaTools = []alphaTool{{Name: "get_weather"}, {Name: "f"}}
+
 type sseEvent struct {
 	Event string
 	Data  map[string]any
@@ -79,7 +81,7 @@ func collectSSECoalesce(t *testing.T, transcript string, coalesce bool) []sseEve
 	t.Helper()
 	rec := httptest.NewRecorder()
 	sink := newSSESink(rec, "test-model", "msg_test", coalesce, false)
-	if err := decodeAlpha(strings.NewReader(transcript), sink); err != nil {
+	if err := decodeAlpha(strings.NewReader(transcript), sink, testAlphaTools); err != nil {
 		t.Fatalf("decodeAlpha: %v", err)
 	}
 	return parseSSE(t, rec.Body.String())
@@ -211,7 +213,7 @@ func TestDecodeAlphaTextDeltasAndUsage(t *testing.T) {
 func TestDecodeAlphaAdjustUsageForDSH(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sink := newSSESink(rec, "test-model", "msg_test", false, true)
-	if err := decodeAlpha(strings.NewReader(realTranscript), sink); err != nil {
+	if err := decodeAlpha(strings.NewReader(realTranscript), sink, testAlphaTools); err != nil {
 		t.Fatalf("decodeAlpha: %v", err)
 	}
 	events := parseSSE(t, rec.Body.String())
@@ -262,25 +264,51 @@ func TestMessageSinkAdjustUsageForDSHIncludesCache(t *testing.T) {
 	}
 }
 
-func TestDecodeAlphaToolInputDeltasAccumulate(t *testing.T) {
-	events := collectSSE(t, realTranscript)
-
-	var partial string
+func TestDecodeAlphaUsesFinalToolCall(t *testing.T) {
+	transcript := `{"type":"tool-input-start","id":"call_abc","toolName":"get_weather Faber"}
+{"type":"tool-input-delta","id":"call_abc","delta":"{\"city\">"}
+{"type":"tool-input-delta","id":"call_abc","delta":"\"London\"}"}
+{"type":"text-delta","text":"Checking"}
+{"type":"tool-input-end","id":"call_abc"}
+{"type":"tool-call","toolCallId":"call_abc","toolName":"get_weather","input":{"city":"Paris"}}
+{"type":"finish","finishReason":"tool-calls"}
+`
+	events := collectSSE(t, transcript)
+	if got := strings.Join(blockEvents(events), ","); got != "start:text,stop,start:tool_use,stop" {
+		t.Fatalf("blocks = %s, want text followed by one complete tool call", got)
+	}
+	var partials []string
 	for _, ev := range events {
-		if ev.Event != "content_block_delta" {
-			continue
-		}
-		delta := ev.Data["delta"].(map[string]any)
-		if delta["type"] == "input_json_delta" {
-			partial += delta["partial_json"].(string)
+		switch ev.Event {
+		case "content_block_start":
+			block := ev.Data["content_block"].(map[string]any)
+			if block["type"] == "tool_use" && (block["id"] != "call_abc" || block["name"] != "get_weather") {
+				t.Errorf("tool block = %v, want final call", block)
+			}
+		case "content_block_delta":
+			delta := ev.Data["delta"].(map[string]any)
+			if delta["type"] == "input_json_delta" {
+				partials = append(partials, delta["partial_json"].(string))
+			}
 		}
 	}
-	var decoded map[string]any
-	if err := json.Unmarshal([]byte(partial), &decoded); err != nil {
-		t.Fatalf("accumulated partial_json %q is not valid JSON: %v", partial, err)
+	if len(partials) != 1 || partials[0] != `{"city":"Paris"}` {
+		t.Errorf("tool input = %v, want one delta containing the final JSON", partials)
 	}
-	if decoded["city"] != "Paris" {
-		t.Errorf("accumulated input = %v, want city=Paris", decoded)
+}
+
+func TestDecodeAlphaDiscardsIncompleteToolAtTokenLimit(t *testing.T) {
+	events := collectSSE(t, `{"type":"text-delta","text":"Checking"}
+{"type":"tool-input-start","id":"call_abc","toolName":"get_weather"}
+{"type":"tool-input-delta","id":"call_abc","delta":"{\"city\":"}
+{"type":"finish","finishReason":"length"}
+`)
+	if got := strings.Join(blockEvents(events), ","); got != "start:text,stop" {
+		t.Errorf("blocks = %s, want only text", got)
+	}
+	last := len(events) - 1
+	if events[last].Event != "message_stop" || events[last-1].Data["delta"].(map[string]any)["stop_reason"] != "max_tokens" {
+		t.Errorf("terminal events = %v, want max_tokens stop", events[last-1:])
 	}
 }
 
@@ -410,7 +438,7 @@ func TestDecodeAlphaEmptyStreamStillCloses(t *testing.T) {
 
 func TestMessageSinkBuildsAnthropicMessage(t *testing.T) {
 	sink := &messageSink{}
-	if err := decodeAlpha(strings.NewReader(realTranscript), sink); err != nil {
+	if err := decodeAlpha(strings.NewReader(realTranscript), sink, testAlphaTools); err != nil {
 		t.Fatalf("decodeAlpha: %v", err)
 	}
 	msg := sink.message("msg_x", "test-model")
@@ -437,7 +465,7 @@ func TestMessageSinkBuildsAnthropicMessage(t *testing.T) {
 	if content[2]["type"] != "tool_use" || content[2]["name"] != "get_weather" {
 		t.Errorf("tool block = %v", content[2])
 	}
-	if content[2]["input"].(map[string]any)["city"] != "Paris" {
+	if string(content[2]["input"].(json.RawMessage)) != `{"city":"Paris"}` {
 		t.Errorf("tool input = %v", content[2]["input"])
 	}
 	usage := msg["usage"].(map[string]any)
