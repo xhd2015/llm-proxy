@@ -530,7 +530,7 @@ func codexCatalogTarget(targetPath, generated string) (state, content, note stri
 
 func configWebAssetAllowed(path string) bool {
 	switch path {
-	case "/", "/app.js", "/tree.mjs", "/url-state.mjs", "/model-run.mjs", "/editor-controls.mjs", "/confirm-modal.mjs", "/stats-view.mjs", "/stats-panel.mjs", "/stats-timeline.mjs", "/asset-base.mjs", "/style.css", "/model.schema.json":
+	case "/", "/app.js", "/tree.mjs", "/url-state.mjs", "/model-run.mjs", "/editor-controls.mjs", "/confirm-modal.mjs", "/stats-view.mjs", "/stats-panel.mjs", "/stats-timeline.mjs", "/stats-health.mjs", "/asset-base.mjs", "/style.css", "/model.schema.json":
 		return true
 	}
 	if !strings.HasPrefix(path, "/vs/") || strings.HasSuffix(path, "/") || strings.Contains(path, "..") || strings.Contains(path, `\`) {

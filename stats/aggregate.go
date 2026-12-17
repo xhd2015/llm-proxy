@@ -96,9 +96,29 @@ type Board struct {
 	Lines   int    `json:"lines"`
 	Skipped int    `json:"skipped"`
 
-	Totals   Totals       `json:"totals"`
-	Groups   []Group      `json:"groups"`
-	Accounts []AccountRow `json:"accounts"`
+	Totals Totals `json:"totals"`
+	// Health is the whole window judged against the budget, across every row.
+	// It is the one figure that answers "was this window's traffic served on
+	// time", which no rate or percentile in Totals can.
+	Health Health `json:"health"`
+	// ProviderHealth is one entry per provider seen in the window, ordered by
+	// rounds. The grouped rows below answer "which model", but a provider is
+	// the unit a reader compares — different upstream, different failure mode —
+	// and a slow model inside a healthy provider is a different claim from a
+	// provider whose every model is slow.
+	ProviderHealth []ProviderHealth `json:"providerHealth"`
+	// HealthSeries is ProviderHealth drawn bucket by bucket, aligned with
+	// Series. It is present only for a provider+model board, the same condition
+	// that produces the timeline.
+	HealthSeries []HealthSeries `json:"healthSeries,omitempty"`
+	// HealthBudgetMs, HealthMinRate, and HealthMinCoverage echo the thresholds
+	// the figures above were judged against, so a stored board stays readable
+	// after the defaults change.
+	HealthBudgetMs    int64        `json:"healthBudgetMs"`
+	HealthMinRate     float64      `json:"healthMinRate"`
+	HealthMinCoverage float64      `json:"healthMinCoverage"`
+	Groups            []Group      `json:"groups"`
+	Accounts          []AccountRow `json:"accounts"`
 	// Users is the By user table: one row per identity, plus UnattributedUser
 	// for rounds nobody signed. Always present, in every grouping, because the
 	// card answers "who used this window" regardless of how the rows above are
@@ -206,6 +226,10 @@ type ModelRow struct {
 	FirstTokenP95 float64  `json:"firstTokenP95"`
 	MedianWindow  float64  `json:"medianWindowSeconds"`
 	Accounts      []string `json:"accounts"`
+	// Health judges this row's rounds against the same budget the strip uses,
+	// so a model's qualifier and its provider's percentage are one measurement
+	// at two zoom levels.
+	Health Health `json:"health"`
 	// Users names the identities that hit this model, in the same spirit as
 	// Accounts. UnattributedUser appears here too, because "some of this
 	// model's rounds were unsigned" is a fact about the row, not a gap to hide.
@@ -278,6 +302,10 @@ type AggregateOptions struct {
 	Window  Window
 	GroupBy GroupBy
 	Runner  string
+	// Budget is the health yardstick. A zero Budget takes the package
+	// defaults, so a caller that only wants the throughput numbers need not
+	// state one.
+	Budget Budget
 	// Now is injectable for tests; nil means time.Now.
 	Now func() time.Time
 }
@@ -331,7 +359,16 @@ func Aggregate(opts AggregateOptions) (Board, error) {
 		return Board{}, err
 	}
 
+	budget := opts.Budget.WithDefaults()
+	board.HealthBudgetMs = budget.WaitMs
+	board.HealthMinRate = budget.MinRate
+	board.HealthMinCoverage = budget.MinCoverage
+
 	acc := newAccumulator(groupBy, board.Runner, cutoff, at, span)
+	acc.budget = budget
+	// The trailing window is measured from now, not from the file's newest
+	// round: "how is it right now" is a question about the clock.
+	acc.recentCutoff = at.Add(-RecentHealthWindow)
 	for _, path := range files {
 		board.Files++
 		readDayFile(path, acc, &board)
@@ -424,6 +461,11 @@ type bucket struct {
 	providers map[string]struct{}
 	runners   map[string]struct{}
 	hourly    []int
+	// health judges the same rounds against the configured budget. It lives on
+	// the bucket so every row, every user, and the totals are judged by one
+	// pass over one event, rather than separate passes that could disagree
+	// about which rounds they saw.
+	health healthAcc
 }
 
 func newBucket() *bucket {
@@ -437,11 +479,24 @@ func newBucket() *bucket {
 	}
 }
 
+// healthJudge carries the yardstick into every bucket an event touches, so one
+// event is judged the same way on the totals, the row, the account, the user,
+// and the runner.
+type healthJudge struct {
+	budget       Budget
+	recentCutoff time.Time
+}
+
 // add folds one event into the bucket. Rates are quantised because a sorted
 // []int32 is far cheaper than a sorted []float64 at dashboard volumes.
-func (b *bucket) add(event Event, hour int) {
+//
+// at is the round's start, which the health accumulator needs: judging a round
+// as "recent" is a question about when it ran, not about which row it landed
+// in.
+func (b *bucket) add(event Event, at time.Time, hour int, judge healthJudge) {
 	b.rounds++
 	b.tokens += event.Token.Count
+	b.health.add(event, at, judge.budget, judge.recentCutoff)
 	if event.Account != "" {
 		b.accounts[event.Account] = struct{}{}
 	}
@@ -489,6 +544,16 @@ type accumulator struct {
 
 	runnerSeen map[string]struct{}
 
+	// budget and recentCutoff are the health yardstick, copied into every
+	// bucket this accumulator adds to.
+	budget       Budget
+	recentCutoff time.Time
+	// providerHealth is the health strip's source. It is kept beside the rows
+	// rather than derived from them because a provider-grouped board has one
+	// row per provider anyway, while a user-grouped one has none.
+	providerHealth map[string]*bucket
+	providerKeys   []string
+
 	rows       map[aggregateKey]*bucket
 	rowKeys    []aggregateKey
 	accounts   map[aggregateKey]*bucket
@@ -507,21 +572,27 @@ type accumulator struct {
 	series      []*bucket
 	bucketSize  time.Duration
 	seriesStart time.Time
+	// providerSeries is the same timeline split by provider, keyed by provider
+	// name, so the health panel can draw one line per upstream. The per-provider
+	// slices are allocated on first use: a board that never draws them (a
+	// non-generic grouping) pays nothing.
+	providerSeries map[string][]*bucket
 }
 
 func newAccumulator(groupBy GroupBy, runner string, cutoff, now time.Time, span time.Duration) *accumulator {
 	a := &accumulator{
-		groupBy:    groupBy,
-		runner:     runner,
-		cutoff:     cutoff,
-		now:        now,
-		span:       span,
-		runnerSeen: map[string]struct{}{},
-		rows:       map[aggregateKey]*bucket{},
-		accounts:   map[aggregateKey]*bucket{},
-		users:      map[string]*bucket{},
-		runners:    map[string]*bucket{},
-		totals:     newBucket(),
+		groupBy:        groupBy,
+		runner:         runner,
+		cutoff:         cutoff,
+		now:            now,
+		span:           span,
+		runnerSeen:     map[string]struct{}{},
+		rows:           map[aggregateKey]*bucket{},
+		accounts:       map[aggregateKey]*bucket{},
+		users:          map[string]*bucket{},
+		runners:        map[string]*bucket{},
+		providerHealth: map[string]*bucket{},
+		totals:         newBucket(),
 	}
 	if groupBy == GroupByProviderModel {
 		a.bucketSize, a.seriesStart, a.series = newSeries(now, cutoff, span)
@@ -552,6 +623,29 @@ func newSeries(now, cutoff time.Time, span time.Duration) (time.Duration, time.T
 		slots[i] = newBucket()
 	}
 	return size, start, slots
+}
+
+// addProviderSeries folds one event into its provider's copy of the timeline.
+//
+// The per-provider slices are allocated lazily: a window with three providers
+// pays for three slices, and each slot inside them is allocated only when that
+// provider actually had a round in it.
+func (a *accumulator) addProviderSeries(event Event, at time.Time, index int, judge healthJudge) {
+	if a.series == nil || event.Provider == "" {
+		return
+	}
+	if a.providerSeries == nil {
+		a.providerSeries = map[string][]*bucket{}
+	}
+	slots := a.providerSeries[event.Provider]
+	if slots == nil {
+		slots = make([]*bucket, len(a.series))
+		a.providerSeries[event.Provider] = slots
+	}
+	if slots[index] == nil {
+		slots[index] = newBucket()
+	}
+	slots[index].add(event, at, -1, judge)
 }
 
 // bucketIndex maps an instant onto its timeline slot, or -1 when it falls
@@ -602,12 +696,28 @@ func (a *accumulator) add(event Event, at time.Time) {
 		return
 	}
 	hour := a.hourIndex(at)
-	a.totals.add(event, hour)
+	judge := healthJudge{budget: a.budget, recentCutoff: a.recentCutoff}
+	a.totals.add(event, at, hour, judge)
 
 	// The timeline is filtered like the totals: a runner-filtered board draws
 	// only that runner's rounds, so the line and the KPI agree.
 	if index := a.bucketIndex(at); index >= 0 {
-		a.series[index].add(event, -1)
+		a.series[index].add(event, at, -1, judge)
+		a.addProviderSeries(event, at, index, judge)
+	}
+
+	// Provider health is collected in every grouping: the strip compares
+	// providers to each other, which is orthogonal to how the rows below are
+	// split. It is kept apart from the rows so a provider-grouped board does not
+	// have to reconstruct it from model rows.
+	if event.Provider != "" {
+		providerRow := a.providerHealth[event.Provider]
+		if providerRow == nil {
+			providerRow = newBucket()
+			a.providerHealth[event.Provider] = providerRow
+			a.providerKeys = append(a.providerKeys, event.Provider)
+		}
+		providerRow.add(event, at, -1, judge)
 	}
 
 	key := a.keyFor(event)
@@ -617,7 +727,7 @@ func (a *accumulator) add(event Event, at time.Time) {
 		a.rows[key] = row
 		a.rowKeys = append(a.rowKeys, key)
 	}
-	row.add(event, hour)
+	row.add(event, at, hour, judge)
 	if a.groupBy == GroupByProviderModel {
 		row.withWindow(event)
 	}
@@ -633,7 +743,7 @@ func (a *accumulator) add(event Event, at time.Time) {
 			a.accounts[accountKey] = accountRow
 			a.accountKey = append(a.accountKey, accountKey)
 		}
-		accountRow.add(event, -1)
+		accountRow.add(event, at, -1, judge)
 	}
 
 	// The By user table is built in every grouping, unlike By account: it
@@ -647,7 +757,7 @@ func (a *accumulator) add(event Event, at time.Time) {
 		a.users[userKey] = userRow
 		a.userKeys = append(a.userKeys, userKey)
 	}
-	userRow.add(event, -1)
+	userRow.add(event, at, -1, judge)
 	if userKey != UnattributedUser {
 		a.attributed++
 	}
@@ -658,7 +768,7 @@ func (a *accumulator) add(event Event, at time.Time) {
 		a.runners[event.AgentRunner] = runnerRow
 		a.runnerKeys = append(a.runnerKeys, event.AgentRunner)
 	}
-	runnerRow.add(event, -1)
+	runnerRow.add(event, at, -1, judge)
 
 	a.pushRecent(event)
 }
@@ -765,6 +875,7 @@ func (a *accumulator) finish(board *Board) {
 			FirstTokenP50: latencyPercentile(row.waits, 0.50),
 			FirstTokenP95: latencyPercentile(row.waits, 0.95),
 			MedianWindow:  medianWindow(row.windows),
+			Health:        row.health.result(a.budget),
 			Accounts:      sortedKeys(row.accounts),
 			Users:         sortedKeys(row.users),
 			Runners:       sortedKeys(row.runners),
@@ -855,6 +966,12 @@ func (a *accumulator) finish(board *Board) {
 		FirstTokenP95: latencyPercentile(a.totals.waits, 0.95),
 	}
 
+	// Health is filled from the same buckets the rows above came from, so the
+	// strip, a model row, and the totals cannot disagree: they are one
+	// accumulator judging the same events.
+	board.Health = a.totals.health.result(a.budget)
+	board.ProviderHealth = a.providerHealthRows()
+
 	// The timeline is emitted last but describes the same rounds as Totals, so
 	// summing every bucket must reproduce them. Empty slots stay in the slice:
 	// the renderer breaks the line there instead of drawing a false zero.
@@ -877,6 +994,7 @@ func (a *accumulator) finish(board *Board) {
 				FirstTokenP95: latencyPercentile(slot.waits, 0.95),
 			}
 		}
+		board.HealthSeries = a.providerHealthSeries()
 	}
 
 	if len(a.recent) > recentLimit {

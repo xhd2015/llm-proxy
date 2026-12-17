@@ -3,10 +3,11 @@ import {
   bucketCountLine, medianRateSeries, rateSeries, renderTimeline, roundBars,
   timelineEmpty, tokenBars, waitSeries,
 } from './stats-timeline.mjs';
+import {healthSeriesFor, renderHealthStrip} from './stats-health.mjs';
 import {
   accountLabel, filterGroups, hasRows, kfmt, latency, latencyPair, providerLine,
   isUnattributed, rate, rateCeiling, ratePercent, readAtLine, runnerLabel, seconds,
-  sharePercent, sparkBars, streamingNote, UNATTRIBUTED_USER, userLabel,
+  sharePercent, sparkBars, streamingNote, ttftNote, UNATTRIBUTED_USER, userLabel,
 } from './stats-view.mjs';
 
 // The Stats tab renders one already-aggregated board. Nothing here writes: the
@@ -171,6 +172,7 @@ function render() {
     renderEmpty();
     return;
   }
+  renderHealth();
   renderGroups(filterGroups(board.groups, query));
   drawTimeline();
   renderUsers();
@@ -263,13 +265,16 @@ export function redrawStatsTimeline() {
 
 /** clearLists drops the rendered rows without touching the static skeleton. */
 function clearLists() {
-  for (const id of ['stats-groups', 'stats-users', 'stats-accounts', 'stats-runners', 'stats-recent']) {
+  for (const id of ['stats-groups', 'stats-users', 'stats-accounts', 'stats-runners', 'stats-recent', 'stats-health-rows']) {
     const host = $(id);
     if (host) host.replaceChildren();
   }
   $('stats-users-card').hidden = true;
   $('stats-accounts-card').hidden = true;
   $('stats-recent-card').hidden = true;
+  // The health card hides with the rest: a stale strip beside an error message
+  // would describe a window the page is no longer showing.
+  $('stats-health-card').hidden = true;
 }
 
 function renderRunnerOptions() {
@@ -309,6 +314,22 @@ function renderKpis() {
   // a 4-up grid stays 2x2 on a phone.
   $('stats-firsttoken').textContent = latencyPair(totals.firstTokenP50, totals.firstTokenP95);
   $('stats-p50-note').textContent = `p50 across ${(Number(totals.streaming) || 0).toLocaleString()} streaming rounds`;
+}
+
+/**
+ * renderHealth draws the provider strip and attaches each provider's timeline
+ * slice to its row.
+ *
+ * The slice is attached here rather than fetched per row: the board carries one
+ * HealthSeries per provider, and a row that looked it up by name would make the
+ * renderer depend on the two lists agreeing by index.
+ */
+function renderHealth() {
+  const rows = (board?.providerHealth || []).map((row) => ({
+    ...row,
+    healthSeries: healthSeriesFor(board, row.provider),
+  }));
+  renderHealthStrip({...board, providerHealth: rows});
 }
 
 function renderEmpty() {
@@ -407,6 +428,18 @@ function modelRow(row, ceiling) {
     node('b', latency(row.firstTokenP95), 'stats-muted'),
     node('small', 'p50/p95'),
   );
+  // The note is the only thing on this row that says how much of the tail was
+  // over budget, or that the provider could not be measured at all. Without it
+  // "4.9s / 65.3s" reads as a healthy model with a fat tail.
+  const note = ttftNote(row.health);
+  if (note) {
+    const measured = Number(row.health?.judged) || 0;
+    const rounds = Number(row.health?.rounds) || 0;
+    const unmeasured = rounds > 0 && measured === 0;
+    const overBudget = measured > 0 && measured - (Number(row.health?.passed) || 0) > 0;
+    const className = unmeasured || overBudget ? 'stats-ttft-note alert' : 'stats-ttft-note';
+    ttft.append(node('span', note, className));
+  }
 
   const spark = node('div', undefined, 'stats-spark');
   spark.append(sparkline(row.hourly));

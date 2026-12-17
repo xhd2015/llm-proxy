@@ -172,6 +172,106 @@ export function runnerLabel(row) {
   return runners.length ? runners.join(' · ') : 'unknown runner';
 }
 
+/**
+ * healthPercent renders a health figure, or a dash when it was withheld.
+ *
+ * The server omits the percentage when too few rounds were measurable. That
+ * absence is not 0%: a provider nobody could measure is unjudged, and drawing
+ * it as zero would slander it, while drawing it as 100 would hide a blind spot.
+ * Both are worse than saying nothing, so the dash is the only honest option.
+ */
+export function healthPercent(health) {
+  const value = health?.percent;
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  return Math.round(value) + '%';
+}
+
+/** healthTone maps a health figure onto the badge's severity class. */
+export function healthTone(health) {
+  const value = health?.percent;
+  // Unjudged is its own tone, not the worst one: it is a gap in the data, and
+  // styling it like a failure would send a reader looking for a cause.
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'none';
+  if (value >= 95) return 'good';
+  if (value >= 80) return 'mid';
+  return 'bad';
+}
+
+/** coverageLine states how much of the traffic the figure actually covers. */
+export function coverageLine(health) {
+  const judged = Number(health?.judged) || 0;
+  const rounds = Number(health?.rounds) || 0;
+  if (!rounds) return 'no rounds';
+  const coverage = Math.round(Number(health?.coverage) || 0);
+  return `${judged.toLocaleString()} of ${rounds.toLocaleString()} measured · coverage ${coverage}%`;
+}
+
+/**
+ * floorLine reads the floor, which is the only figure that separates a queue
+ * from a fixed stage: a floor that moves with the clock is traffic, and a floor
+ * that sits still is something that got slower.
+ */
+export function floorLine(health) {
+  const floor = Number(health?.floorMs) || 0;
+  if (floor <= 0) return 'no floor measured';
+  return 'floor ' + latency(floor);
+}
+
+/**
+ * recentLine is the trailing-window figure, shown only when it disagrees with
+ * the window's own number by enough to matter.
+ *
+ * A provider at 84% over the day and 0% in the last quarter hour is not the
+ * same statement as 84% steady, and the difference is the whole reason to look.
+ */
+export function recentLine(health, threshold = 20) {
+  const now = health?.recentPercent;
+  const window = health?.percent;
+  if (typeof now !== 'number' || !Number.isFinite(now)) return '';
+  const judged = Number(health?.recentJudged) || 0;
+  if (!judged) return '';
+  const base = typeof window === 'number' && Number.isFinite(window) ? window : now;
+  if (Math.abs(now - base) < threshold) return '';
+  const arrow = now < base ? '▼' : '▲';
+  return `${arrow} ${Math.round(now)}% now`;
+}
+
+/**
+ * ttftNote qualifies a model row's TTFT cell.
+ *
+ * Without it, "4.9s / 65.3s" reads as a healthy model with a fat tail. With the
+ * share over budget and the current floor beside it, the same numbers say the
+ * provider has answered nothing quickly since a specific hour.
+ */
+export function ttftNote(health) {
+  if (!health) return '';
+  const judged = Number(health.judged) || 0;
+  const rounds = Number(health.rounds) || 0;
+  if (!rounds) return '';
+  // Nothing measurable: say so rather than leave the dashes unexplained, which
+  // is how a silent instrument survives for a week.
+  if (!judged) return 'not measured · coverage 0%';
+  const coverage = Number(health.coverage) || 0;
+  const parts = [];
+  if (coverage < 100) {
+    parts.push(`${Math.round(coverage)}% measured`);
+  }
+  const passed = Number(health.passed) || 0;
+  const over = Math.max(0, judged - passed);
+  const budgetMs = Number(health.waitBudgetMs) || 0;
+  const budget = budgetMs > 0 ? Math.round(budgetMs / 1000) + 's' : 'budget';
+  const share = Math.round((over / judged) * 100);
+  parts.push(share > 0 ? `${share}% over ${budget}` : `all within ${budget}`);
+  const floor = Number(health.floorMs) || 0;
+  if (floor > 0) parts.push('floor ' + latency(floor));
+  return parts.join(' · ');
+}
+
+/** hasHealth reports whether a board carries a judged window at all. */
+export function hasHealth(board) {
+  return Boolean(board && board.health && Number(board.health.rounds) > 0);
+}
+
 /** hasRows reports whether the board has anything to draw. */
 export function hasRows(board) {
   return (Number(board?.totals?.rounds) || 0) > 0;

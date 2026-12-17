@@ -46,6 +46,26 @@ type proxyConfig struct {
 type configStats struct {
 	Enabled *bool  `json:"enabled,omitempty"`
 	Dir     string `json:"dir,omitempty"`
+	// Health is the budget the dashboard judges rounds against. Absent means
+	// the package defaults; stating one threshold leaves the others defaulted.
+	Health *configStatsHealth `json:"health,omitempty"`
+}
+
+// configStatsHealth tunes the dashboard's health yardstick.
+//
+// These live in the config rather than in the page because health is a claim
+// about what "fast enough" means for this deployment, and a browser-only
+// setting would let two readers of the same jsonl disagree about whether a day
+// was healthy. Changing them rewrites the verdict for every past window, so
+// the board echoes the thresholds it used beside the figure.
+type configStatsHealth struct {
+	// WaitMs is the first-token deadline in milliseconds.
+	WaitMs int64 `json:"waitMs,omitempty"`
+	// MinRate is the emit-window floor in tokens per second.
+	MinRate float64 `json:"minRate,omitempty"`
+	// MinCoverage is the percent of rounds that must be measurable before a
+	// percentage is reported at all. Below it the board shows a dash.
+	MinCoverage float64 `json:"minCoverage,omitempty"`
 }
 
 // configSessions configures the conversation dump.
@@ -307,6 +327,9 @@ func validateProxyConfig(config proxyConfig) ([]effectiveRoute, error) {
 	if strings.TrimSpace(config.Listen) == "" {
 		failures = append(failures, fmt.Errorf("listen: is required"))
 	}
+	if err := validateStatsHealth(config.Stats); err != nil {
+		failures = append(failures, err)
+	}
 	providers := make(map[string]configProvider, len(config.Providers))
 	invalidProviders := make(map[string]bool)
 	for i, provider := range config.Providers {
@@ -550,6 +573,34 @@ func validateProxyConfig(config proxyConfig) ([]effectiveRoute, error) {
 		return nil, errors.Join(failures...)
 	}
 	return routes, nil
+}
+
+// validateStatsHealth refuses health thresholds that cannot mean anything.
+//
+// The point is not to protect the dashboard from odd numbers but to catch a
+// unit mistake before it silently reclassifies a day: waitMs written as 30
+// (seconds intended) would call every round unhealthy, and minCoverage of 200
+// would hide every provider on the board.
+func validateStatsHealth(statsConfig *configStats) error {
+	if statsConfig == nil || statsConfig.Health == nil {
+		return nil
+	}
+	health := statsConfig.Health
+	if health.WaitMs < 0 {
+		return fmt.Errorf("stats.health.waitMs: must not be negative")
+	}
+	// A wait budget of a few milliseconds is not a budget, it is a typo. One
+	// second is the smallest threshold that could describe a served request.
+	if health.WaitMs > 0 && health.WaitMs < 1000 {
+		return fmt.Errorf("stats.health.waitMs: must be at least 1000 (milliseconds); got %d", health.WaitMs)
+	}
+	if health.MinRate < 0 {
+		return fmt.Errorf("stats.health.minRate: must not be negative")
+	}
+	if health.MinCoverage < 0 || health.MinCoverage > 100 {
+		return fmt.Errorf("stats.health.minCoverage: must be between 0 and 100; got %v", health.MinCoverage)
+	}
+	return nil
 }
 
 func addConfigRoute(routes *[]effectiveRoute, seen map[string]string, route effectiveRoute, where string) error {

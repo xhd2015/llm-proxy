@@ -165,6 +165,40 @@ fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 16px; m
 .stats-metric b { font: 600 13px/1.2 ui-monospace, monospace; font-variant-numeric: tabular-nums; }
 .stats-metric small { font-size: 10px; color: var(--faint); }
 .stats-ttft-key { font-size: 9px; letter-spacing: .06em; text-transform: uppercase; font-weight: 700; color: var(--faint); }
+/* The TTFT cell is a .stats-metric, which is a nowrap flex row sized by its
+   content. The health qualifier is the widest thing in it, so left inline it
+   either claims the row (collapsing the model name to one word per line) or
+   overflows onto the sparkline. Wrapping the cell and giving the note a full
+   basis puts it on its own line inside a bounded column. */
+.stats-ttft { flex-wrap: wrap; width: 132px; }
+.stats-ttft-note { flex: 1 0 100%; white-space: normal; font: 10px/1.4 ui-monospace, monospace;
+                   color: var(--faint); }
+.stats-ttft-note.alert { color: var(--danger); font-weight: 650; }
+
+/* Provider health strip: one line per upstream, judged against a fixed budget.
+   It sits above the KPI row because "is anything wrong" comes before "how much
+   traffic was there", and the KPI row alone cannot answer it. */
+.stats-health { margin: 0 0 16px; }
+.stats-health-summary { margin: -4px 0 10px; max-width: 96ch; }
+.stats-health-rows { display: flex; flex-direction: column; }
+.stats-health-row { display: grid; grid-template-columns: 132px 60px 96px minmax(0, 1fr) 84px;
+                    align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--border); }
+.stats-health-row:first-child { border-top: 0; }
+.stats-health-name { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.stats-health-badge { font: 700 13px/1 ui-monospace, monospace; font-variant-numeric: tabular-nums;
+                      text-align: center; padding: 5px 6px; border-radius: 6px; border: 1px solid transparent; }
+.stats-health-badge.good { color: var(--ok); background: #dafbe1; border-color: #1a7f3733; }
+.stats-health-badge.mid { color: var(--warn); background: #fff8c5; border-color: #9a670033; }
+.stats-health-badge.bad { color: var(--danger); background: #ffebe9; border-color: #cf222e40; }
+/* Unjudged is drawn as a hole in the data, not as a failure: a dashed outline
+   says the figure is missing, which is a different claim from a red zero. */
+.stats-health-badge.none { color: var(--faint); background: transparent; border: 1px dashed var(--border-strong); font-weight: 500; }
+.stats-health-spark { min-width: 0; overflow: hidden; }
+.stats-health-spark svg { display: block; width: 100%; height: auto; }
+.stats-health-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.stats-health-meta b { color: var(--text); font-weight: 650; }
+.stats-health-now { font: 600 11px/1.3 ui-monospace, monospace; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+.stats-health-now.down { color: var(--danger); }
 .stats-kpi-extra { margin: 8px 0 0; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .stats-meta-extra { color: var(--muted); }
 .stats-rate { display: flex; align-items: center; gap: 8px; min-width: 168px; }
@@ -226,6 +260,15 @@ fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 16px; m
 @media (max-width: 760px) {
   .stats-byuser .stats-col-ttft, .stats-byuser .stats-col-sessions { display: none; }
   .stats-share-bar { width: 36px; }
+  /* Narrow first: the name and its badge share a line, and the spark, the
+     figures, and the trailing-window note stack under it full width. Leaving
+     the five-column grid would squeeze the name to a sliver. */
+  .stats-health-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 5px; }
+  .stats-health-name { grid-column: 1; }
+  .stats-health-badge { grid-column: 2; }
+  .stats-health-spark { grid-column: 1 / -1; }
+  .stats-health-meta { grid-column: 1 / -1; }
+  .stats-health-now { grid-column: 1 / -1; text-align: left; }
 }
 @media (max-width: 560px) {
   .stats-byuser .stats-col-pct { display: none; }

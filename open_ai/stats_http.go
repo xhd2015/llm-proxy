@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -42,12 +43,44 @@ func (h *configHandler) statsBoard(window, groupBy, runner string) (stats.Board,
 	if err != nil {
 		return stats.Board{}, err
 	}
+	budget, err := statsBudgetFor(h.config)
+	if err != nil {
+		return stats.Board{}, err
+	}
 	return stats.Aggregate(stats.AggregateOptions{
 		Dir:     h.statsDir(),
 		Window:  parsedWindow,
 		GroupBy: parsedGroup,
 		Runner:  strings.TrimSpace(runner),
+		Budget:  budget,
 	})
+}
+
+// statsBudgetFor reads the health yardstick from a config.
+//
+// The config layer already refuses a nonsensical threshold, so an error here
+// only means the value reached this process through a path that skipped
+// validation. Returning it rather than falling back keeps a bad threshold
+// visible instead of quietly judging the day against something else.
+func statsBudgetFor(config proxyConfig) (stats.Budget, error) {
+	if config.Stats == nil || config.Stats.Health == nil {
+		return stats.Budget{}, nil
+	}
+	health := config.Stats.Health
+	if health.WaitMs > 0 && health.WaitMs < 1000 {
+		return stats.Budget{}, fmt.Errorf("stats.health.waitMs: must be at least 1000 (milliseconds); got %d", health.WaitMs)
+	}
+	if health.MinCoverage < 0 || health.MinCoverage > 100 {
+		return stats.Budget{}, fmt.Errorf("stats.health.minCoverage: must be between 0 and 100; got %v", health.MinCoverage)
+	}
+	if health.MinRate < 0 || health.WaitMs < 0 {
+		return stats.Budget{}, fmt.Errorf("stats.health: thresholds must not be negative")
+	}
+	return stats.Budget{
+		WaitMs:      health.WaitMs,
+		MinRate:     health.MinRate,
+		MinCoverage: health.MinCoverage,
+	}, nil
 }
 
 // statsDir reports the directory this proxy reads and writes.
@@ -90,11 +123,17 @@ func handleConfigWebStats(w http.ResponseWriter, r *http.Request, store *configW
 		writeConfigWebJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return true
 	}
+	budget, err := statsBudgetFor(config)
+	if err != nil {
+		writeConfigWebJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return true
+	}
 	board, err := stats.Aggregate(stats.AggregateOptions{
 		Dir:     statsDirFor(config),
 		Window:  parsedWindow,
 		GroupBy: parsedGroup,
 		Runner:  strings.TrimSpace(runner),
+		Budget:  budget,
 	})
 	if err != nil {
 		writeConfigWebJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})

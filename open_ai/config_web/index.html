@@ -38,6 +38,11 @@
       </div>
       <p id="stats-status" class="stats-status" role="status"></p>
       <div id="stats-body">
+        <div class="stats-card stats-health" id="stats-health-card" hidden>
+          <h3>Provider health</h3>
+          <p class="hint stats-health-summary" id="stats-health-summary"></p>
+          <div class="stats-health-rows" id="stats-health-rows"></div>
+        </div>
         <div class="stats-kpis">
           <div class="stats-kpi"><p class="k">Rounds</p><p class="v" id="stats-rounds">0</p><p class="s" id="stats-rounds-note"></p></div>
           <div class="stats-kpi"><p class="k">Output tokens</p><p class="v" id="stats-tokens">0</p><p class="s">usage-reported, latest value per round</p></div>
