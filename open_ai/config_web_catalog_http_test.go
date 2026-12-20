@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func httpProxyTestPayload(ids ...string) string {
@@ -38,7 +39,7 @@ func resetHTTPProxyCache(t *testing.T) {
 		httpProxyCatalogCache.Lock()
 		defer httpProxyCatalogCache.Unlock()
 		httpProxyCatalogCache.entries = map[string]httpProxyCached{}
-		httpProxyCatalogCache.running = map[string]bool{}
+		httpProxyCatalogCache.running = map[string]chan struct{}{}
 	}
 	reset()
 	t.Cleanup(reset)
@@ -297,12 +298,12 @@ func TestHTTPProxyCacheSeparatesCredentials(t *testing.T) {
 	}))
 	defer server.Close()
 	provider := configProvider{Kind: "http-proxy", BaseURL: server.URL + "/v1", Token: "first"}
-	one, err := loadHTTPProxyCatalog(context.Background(), provider, false)
+	one, err := loadHTTPProxyCatalog(context.Background(), provider, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	provider.Token = "second"
-	two, err := loadHTTPProxyCatalog(context.Background(), provider, false)
+	two, err := loadHTTPProxyCatalog(context.Background(), provider, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,6 +312,11 @@ func TestHTTPProxyCacheSeparatesCredentials(t *testing.T) {
 	}
 }
 
+// TestHTTPProxyProbeIsSingleFlight pins both answers to a de-duplicated probe.
+// The editor path refuses with errHTTPProxyProbeRunning because it is answering
+// an HTTP request; the listing path waits and takes the result, because the
+// model-listing refresh reads a probe error as evidence about the provider and
+// a healthy gateway must not look broken just because two probes overlapped.
 func TestHTTPProxyProbeIsSingleFlight(t *testing.T) {
 	resetHTTPProxyCache(t)
 	started, release := make(chan struct{}), make(chan struct{})
@@ -322,15 +328,56 @@ func TestHTTPProxyProbeIsSingleFlight(t *testing.T) {
 	defer server.Close()
 	provider := httpProxyTestDoc(server.URL).Providers[0]
 	done := make(chan error, 1)
-	go func() { _, err := loadHTTPProxyCatalog(context.Background(), provider, true); done <- err }()
+	go func() { _, err := loadHTTPProxyCatalog(context.Background(), provider, true, false); done <- err }()
 	<-started
-	_, err := loadHTTPProxyCatalog(context.Background(), provider, true)
-	close(release)
+	_, err := loadHTTPProxyCatalog(context.Background(), provider, true, false)
 	if !errors.Is(err, errHTTPProxyProbeRunning) {
-		t.Fatalf("second=%v", err)
+		t.Fatalf("editor path: second=%v, want errHTTPProxyProbeRunning", err)
 	}
+	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestHTTPProxyProbeWaitsOnTheListingPath is the other half: a second caller
+// that asks to wait gets the first probe's catalog rather than an error.
+func TestHTTPProxyProbeWaitsOnTheListingPath(t *testing.T) {
+	resetHTTPProxyCache(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		fmt.Fprint(w, httpProxyTestPayload("m"))
+	}))
+	defer server.Close()
+	provider := httpProxyTestDoc(server.URL).Providers[0]
+	first := make(chan error, 1)
+	go func() { _, err := loadHTTPProxyCatalog(context.Background(), provider, true, true); first <- err }()
+	<-started
+	waited := make(chan struct {
+		catalog httpProxyCachedCatalog
+		err     error
+	}, 1)
+	go func() {
+		catalog, err := loadHTTPProxyCatalog(context.Background(), provider, true, true)
+		waited <- struct {
+			catalog httpProxyCachedCatalog
+			err     error
+		}{catalog, err}
+	}()
+	// Give the waiter time to park on the in-flight probe before it can finish.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	got := <-waited
+	if got.err != nil {
+		t.Fatalf("waiter returned %v, want the first probe's catalog", got.err)
+	}
+	if len(got.catalog.Models) == 0 {
+		t.Fatal("waiter got an empty catalog")
 	}
 }
 

@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	httpProxyProbeTimeout  = 30 * time.Second
 	httpProxyProbeMaxBytes = 1 << 20
 	httpProxyCatalogTTL    = 10 * time.Minute
 	httpProxyProbeExcerpt  = 300
@@ -65,8 +64,14 @@ type httpProxyCached struct {
 var httpProxyCatalogCache = struct {
 	sync.Mutex
 	entries map[string]httpProxyCached
-	running map[string]bool
-}{entries: map[string]httpProxyCached{}, running: map[string]bool{}}
+	// running holds one channel per in-flight probe. A second caller waits on
+	// that channel and takes the result instead of being told a probe is
+	// already running: the model-listing refresh treats an error as evidence
+	// about the provider, so reporting a de-duplicated probe as a failure made
+	// a healthy gateway look broken every time the timer and a request miss
+	// overlapped.
+	running map[string]chan struct{}
+}{entries: map[string]httpProxyCached{}, running: map[string]chan struct{}{}}
 
 // httpProxyModelURL appends /models to the configured API base, without
 // inspecting endpoint names, ports, local agent files, or credentials.
@@ -117,7 +122,15 @@ func httpProxyTarget(provider configProvider) (httpProxyEndpoint, error) {
 }
 
 // Catalogs for the same URL but different credentials must never share a cache.
-func loadHTTPProxyCatalog(ctx context.Context, provider configProvider, refresh bool) (httpProxyCachedCatalog, error) {
+//
+// wait decides what a caller does when another probe for the same endpoint is
+// already in flight. The model-listing refresh waits and takes that result,
+// because it reads an error as evidence about the provider: reporting a
+// de-duplicated probe as a failure made a healthy gateway look broken whenever
+// the hourly timer and a request miss overlapped. The editor's on-demand probe
+// does not wait, because it answers an HTTP request and a 409 is a better
+// answer than hanging that request behind someone else's probe.
+func loadHTTPProxyCatalog(ctx context.Context, provider configProvider, refresh, wait bool) (httpProxyCachedCatalog, error) {
 	target, err := httpProxyTarget(provider)
 	if err != nil {
 		return httpProxyCachedCatalog{}, err
@@ -130,15 +143,35 @@ func loadHTTPProxyCatalog(ctx context.Context, provider configProvider, refresh 
 			return entry.catalog, nil
 		}
 	}
-	if httpProxyCatalogCache.running[key] {
+	if done, running := httpProxyCatalogCache.running[key]; running {
+		if !wait {
+			httpProxyCatalogCache.Unlock()
+			return httpProxyCachedCatalog{}, errHTTPProxyProbeRunning
+		}
 		httpProxyCatalogCache.Unlock()
-		return httpProxyCachedCatalog{}, errHTTPProxyProbeRunning
+		select {
+		case <-done:
+			// The probe this caller waited on may have failed. Its own caller saw
+			// that error; this one takes whatever it left behind, which is the
+			// previous catalog when one was cached.
+			httpProxyCatalogCache.Lock()
+			entry, ok := httpProxyCatalogCache.entries[key]
+			httpProxyCatalogCache.Unlock()
+			if ok {
+				return entry.catalog, nil
+			}
+			return httpProxyCachedCatalog{}, errHTTPProxyProbeRunning
+		case <-ctx.Done():
+			return httpProxyCachedCatalog{}, ctx.Err()
+		}
 	}
-	httpProxyCatalogCache.running[key] = true
+	done := make(chan struct{})
+	httpProxyCatalogCache.running[key] = done
 	httpProxyCatalogCache.Unlock()
 	defer func() {
 		httpProxyCatalogCache.Lock()
 		delete(httpProxyCatalogCache.running, key)
+		close(done)
 		httpProxyCatalogCache.Unlock()
 	}()
 	catalog, err := fetchHTTPProxyCatalog(ctx, target)
@@ -265,7 +298,9 @@ func probeHTTPProxyProvider(ctx context.Context, doc proxyConfig, name, protocol
 	if err != nil {
 		return httpProxyProbe{}, err
 	}
-	catalog, err := loadHTTPProxyCatalog(ctx, provider, refresh)
+	// wait=false: this path answers an editor HTTP request, where 409 is a better
+	// answer than blocking behind someone else's probe.
+	catalog, err := loadHTTPProxyCatalog(ctx, provider, refresh, false)
 	if err != nil {
 		return httpProxyProbe{}, err
 	}

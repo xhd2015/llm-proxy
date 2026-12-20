@@ -178,6 +178,11 @@ type configModelListing struct {
 	// MissingTTL is how long a route removed from a provider's listing stays
 	// routable for sessions that already selected it. It is never advertised.
 	MissingTTL string `json:"missingTtl,omitempty"`
+	// CacheDir holds the last listing each provider confirmed. A probe that
+	// fails, or answers with nothing, is served from here instead of emptying
+	// the provider, and a restart reads it before the first probe so the picker
+	// is populated immediately. Empty uses DefaultListingCacheDir.
+	CacheDir string `json:"cacheDir,omitempty"`
 }
 
 type configProvider = modelcatalog.Provider
@@ -903,10 +908,14 @@ type configHandler struct {
 	// warming is true until the first dynamic model-listing pass finishes.
 	// A request that misses during that window joins the pass and retries;
 	// only a pass that cannot finish makes the miss retryable.
-	warming      bool
-	listingDone  chan struct{}
-	listingRun   bool
-	staleRoutes  map[string]staleRoute
+	warming     bool
+	listingDone chan struct{}
+	listingRun  bool
+	staleRoutes map[string]staleRoute
+	// listingCache holds the last listing each provider confirmed, so a failed
+	// probe and a restart both have something to serve instead of an empty
+	// provider. Nil when persistence is disabled.
+	listingCache *listingCache
 	modelOwners  map[string]string
 	providerRuns map[string]*providerRefreshCall
 	lastDemand   map[string]time.Time
@@ -963,6 +972,9 @@ func newConfigHandler(config proxyConfig, routes []effectiveRoute, logger *logut
 		providerRuns: map[string]*providerRefreshCall{}, lastDemand: map[string]time.Time{},
 		startedAt: time.Now(), wake: make(chan struct{}, 1),
 	}
+	if dynamicListing {
+		h.listingCache = newListingCache(listingCacheDir(config), handlerLogf(logger))
+	}
 	for _, route := range routes {
 		handler, err := buildProviderHandler(route, endpoint, logger)
 		if err != nil {
@@ -989,6 +1001,12 @@ func newConfigHandler(config proxyConfig, routes []effectiveRoute, logger *logut
 	reconcileCommandCodePools(config)
 	reconcileQuotaPools(config)
 	h.quotaPools = quotaPoolsFor(config)
+	// Install cached listings before the first probe is started: a restart would
+	// otherwise serve an empty picker until the slowest provider answered, and a
+	// provider whose seed declares none of its models would have nothing at all.
+	if dynamicListing {
+		h.seedFromCache()
+	}
 	return h, nil
 }
 

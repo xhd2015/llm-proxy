@@ -80,6 +80,14 @@ type ListingReport struct {
 	Source    string `json:"source,omitempty"`
 	FetchedAt string `json:"fetchedAt,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// Warning is a probe that answered but whose answer could not be trusted —
+	// an empty listing, or rows served from the cache. Error is a probe that
+	// failed; keeping them apart is what makes "the gateway is down" and "the
+	// gateway is up but has nothing to say" distinguishable without reading logs.
+	Warning     string `json:"warning,omitempty"`
+	AttemptedAt string `json:"attemptedAt,omitempty"`
+	// Cached marks routes built from the persisted last-known-good listing.
+	Cached bool `json:"cached,omitempty"`
 }
 
 // ProviderReport summarises one configured provider.
@@ -655,9 +663,15 @@ func dirExists(path string) bool {
 }
 
 func listingReportOf(status providerListingStatus) ListingReport {
-	report := ListingReport{Seed: status.Seed, Source: status.Source, Error: status.Error}
+	report := ListingReport{
+		Seed: status.Seed, Source: status.Source, Error: status.Error,
+		Warning: status.Warning, Cached: status.Cached,
+	}
 	if !status.FetchedAt.IsZero() {
 		report.FetchedAt = status.FetchedAt.Format(time.RFC3339)
+	}
+	if !status.AttemptedAt.IsZero() {
+		report.AttemptedAt = status.AttemptedAt.Format(time.RFC3339)
 	}
 	return report
 }

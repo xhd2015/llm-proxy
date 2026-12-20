@@ -19,9 +19,14 @@ const (
 	modelListingModeStatic  = "static"
 	modelListingModeDynamic = "dynamic"
 	defaultListingRefresh   = time.Hour
-	defaultListingProbe     = 30 * time.Second
-	defaultListingMissing   = time.Hour
-	defaultDemandCooldown   = 30 * time.Second
+	// defaultListingProbe is how long one provider's listing probe may take. It
+	// is five minutes rather than the thirty seconds this started at because the
+	// slowest provider here publishes its catalogue over the public internet: a
+	// thirty-second bound turned a slow-but-working fetch into a timeout, and the
+	// timeout was reported as "this provider has no models".
+	defaultListingProbe   = 5 * time.Minute
+	defaultListingMissing = time.Hour
+	defaultDemandCooldown = 30 * time.Second
 )
 
 var (
@@ -41,8 +46,20 @@ type listingEntry struct {
 type providerListingStatus struct {
 	FetchedAt time.Time
 	Error     string
-	Source    string
-	Seed      bool
+	// Warning separates "the probe answered and its answer cannot be trusted"
+	// from "the probe failed". An empty listing used to be indistinguishable
+	// from a confirmed one, so a gateway returning 200 with no models looked
+	// exactly like a provider that had withdrawn every model.
+	Warning string
+	// AttemptedAt records when the last probe was tried, which Error alone does
+	// not: a status could carry an error and a FetchedAt hours older than the
+	// attempt that produced it.
+	AttemptedAt time.Time
+	// Cached reports that these routes came from the persisted last-known-good
+	// listing rather than from this probe.
+	Cached bool
+	Source string
+	Seed   bool
 }
 
 type staleRoute struct {
@@ -398,7 +415,23 @@ func (h *configHandler) refreshProvider(ctx context.Context, providerName string
 	listed, source, err := fetchProviderListing(probeCtx, config, provider, timeout)
 	if err != nil {
 		h.recordProviderListingError(providerName, source, err, generation)
+		// A provider whose seed declares none of its models has nothing to keep
+		// when its probe fails, so without this it loses every route. The cache
+		// is the last listing a probe actually confirmed, which is a better
+		// answer than nothing.
+		h.serveCachedListing(config, provider, providerName, err.Error(), source, generation)
 		return err
+	}
+	// An empty listing is not a statement that every model was withdrawn. A
+	// gateway answers 200 with `{"data":[]}` when its own backend is unhealthy,
+	// and replacing this provider's routes with nothing on that basis empties a
+	// provider whose seed declares none of its models — the case this whole
+	// fallback exists for. Only a provider that has never had a route accepts an
+	// empty answer as its truth.
+	if len(listed) == 0 {
+		if h.keepProviderRoutesOnEmptyListing(config, provider, providerName, source, generation) {
+			return nil
+		}
 	}
 
 	h.mu.RLock()
@@ -440,17 +473,12 @@ func (h *configHandler) refreshProvider(ctx context.Context, providerName string
 	for _, route := range merged {
 		mergedNames[route.clientModelName] = true
 	}
-	previous := make([]effectiveRoute, 0)
-	for _, route := range models {
-		if route.provider.Name == providerName {
-			previous = append(previous, route)
-		}
-	}
-	for _, entry := range stale {
-		if entry.route.provider.Name == providerName {
-			previous = append(previous, entry.route)
-		}
-	}
+	// Same set the empty-listing guard reads, from the snapshots this pass
+	// already holds: a route that became stale a moment ago is still something
+	// this provider serves, and its TTL clock must keep running from when it
+	// first went missing rather than restarting here.
+	previous := append(append([]effectiveRoute(nil), models...), staleRoutesOf(stale)...)
+	previous = routesOfProvider(previous, providerName)
 	for _, route := range previous {
 		if mergedNames[route.clientModelName] {
 			continue
@@ -474,8 +502,156 @@ func (h *configHandler) refreshProvider(ctx context.Context, providerName string
 	for _, entry := range nextStale {
 		routes = append(routes, entry.route)
 	}
-	status[providerName] = providerListingStatus{FetchedAt: now, Source: source}
-	return h.replaceRoutesAtGeneration(routes, nextModels, nextStale, status, generation)
+	// A confirmed non-empty answer clears whatever the previous attempt left
+	// behind: leaving Error or Warning set next to a fresh FetchedAt would make
+	// the status describe two different probes.
+	status[providerName] = providerListingStatus{FetchedAt: now, AttemptedAt: now, Source: source}
+	if err := h.replaceRoutesAtGeneration(routes, nextModels, nextStale, status, generation); err != nil {
+		return err
+	}
+	// Persist only what this probe confirmed, and only after the routes were
+	// installed: a cache written for a generation that lost the race would
+	// describe a route table the process never served.
+	h.listingCache.saveQuietly(listingCacheEntry{
+		Provider:  providerName,
+		Source:    source,
+		FetchedAt: now,
+		Models:    listed,
+	})
+	return nil
+}
+
+// serveCachedListing rebuilds one provider's routes from its persisted listing
+// after a probe failed, so a provider with no static models keeps serving what
+// it last confirmed.
+//
+// It reports nothing to its caller on purpose. The probe error is still the
+// error; the cache only decides what the route table does about it. A provider
+// with no cache, or a cache the config can no longer build routes from, is left
+// exactly as it was.
+func (h *configHandler) serveCachedListing(config proxyConfig, provider configProvider,
+	providerName, reason, source string, generation uint64,
+) {
+	if h.listingCache == nil {
+		return
+	}
+	entry, ok := h.listingCache.load(providerName)
+	if !ok {
+		return
+	}
+	h.applyListingRows(config, provider, providerName, entry.Models, source, generation, listingOrigin{
+		cached:  true,
+		fetched: entry.FetchedAt,
+		reason:  reason,
+	})
+}
+
+// listingOrigin describes where a set of rows came from, so the status line
+// says "served from the cached listing fetched at 12:55" instead of presenting
+// cached rows as a fresh answer.
+type listingOrigin struct {
+	cached  bool
+	fetched time.Time
+	reason  string
+}
+
+// applyListingRows installs one provider's routes from a set of upstream rows.
+func (h *configHandler) applyListingRows(config proxyConfig, provider configProvider,
+	providerName string, rows []listingEntry, source string, generation uint64, origin listingOrigin,
+) bool {
+	h.mu.RLock()
+	models := append([]effectiveRoute(nil), h.models...)
+	stale := cloneStaleRoutes(h.staleRoutes)
+	status := cloneListingStatus(h.status)
+	h.mu.RUnlock()
+
+	byProvider := routesByProvider(models)
+	for _, entry := range stale {
+		byProvider[entry.route.provider.Name] = append(byProvider[entry.route.provider.Name], entry.route)
+	}
+	merged, err := routesForFetchedProvider(config, provider, rows, namesTakenByOthers(byProvider, providerName))
+	if err != nil {
+		if h.logger != nil {
+			h.logger.Printf("model listing %s: cached rows cannot be routed: %v", providerName, err)
+		}
+		return false
+	}
+	if len(merged) == 0 {
+		return false
+	}
+	nextModels := replaceProviderModels(config, models, providerName, merged)
+	// A cached listing restores routes; it never rewinds a stale clock. A model
+	// the provider really did withdraw keeps counting down from when a
+	// successful refresh first missed it, so a fallback cannot keep it alive
+	// forever — the failure mode a cache invites, and the reason the config's
+	// missingTtl exists at all.
+	//
+	// Entries whose TTL has already run out are dropped rather than carried, and
+	// a restored route that is still inside its TTL keeps its original
+	// missingSince unchanged.
+	nextStale := make(map[string]staleRoute, len(stale))
+	ttl := modelListingMissingTTL(config)
+	now := time.Now()
+	for key, entry := range stale {
+		if now.Sub(entry.missingSince) <= ttl {
+			nextStale[key] = entry
+		}
+	}
+	routes := make([]effectiveRoute, 0, len(nextModels)+len(nextStale))
+	routes = append(routes, nextModels...)
+	for _, entry := range nextStale {
+		routes = append(routes, entry.route)
+	}
+	previous := status[providerName]
+	entry := providerListingStatus{
+		Source:      firstNonEmpty(source, previous.Source),
+		AttemptedAt: now,
+		Cached:      origin.cached,
+	}
+	if origin.cached {
+		entry.FetchedAt = origin.fetched
+		entry.Warning = fmt.Sprintf("%s; serving the cached listing from %s",
+			origin.reason, origin.fetched.Format(time.RFC3339))
+	} else {
+		entry.FetchedAt = now
+	}
+	status[providerName] = entry
+	if err := h.replaceRoutesAtGeneration(routes, nextModels, nextStale, status, generation); err != nil {
+		if h.logger != nil {
+			h.logger.Printf("model listing %s: cached rows not installed: %v", providerName, err)
+		}
+		return false
+	}
+	return true
+}
+
+// seedFromCache installs every provider's cached listing before the first probe
+// runs, so a restart has routes before any network call. This is the case that
+// made a gateway's models appear only after the first successful probe of a new
+// process — minutes of an empty picker after every restart.
+func (h *configHandler) seedFromCache() {
+	if h.listingCache == nil {
+		return
+	}
+	config := h.configSnapshot()
+	for _, provider := range config.Providers {
+		entry, ok := h.listingCache.load(provider.Name)
+		if !ok {
+			continue
+		}
+		if len(configModelsOfProvider(config, provider.Name)) > 0 {
+			// The config declares rows for this provider, so the config describes
+			// it until a probe says otherwise. Seeding from the cache here would
+			// override an explicit statement with an older observation.
+			continue
+		}
+		installed := h.applyListingRows(config, provider, provider.Name, entry.Models, entry.Source,
+			h.generationSnapshot(), listingOrigin{cached: true, fetched: entry.FetchedAt, reason: "not probed yet"})
+		if installed && h.logger != nil {
+			h.logger.Printf("model listing %s: seeded %d route(s) from the cached listing of %s",
+				provider.Name, len(entry.Models), entry.FetchedAt.Format(time.RFC3339))
+		}
+	}
 }
 
 // replaceRoutesAtGeneration installs probed routes only when the config they
@@ -515,8 +691,74 @@ func (h *configHandler) recordProviderListingError(providerName, source string, 
 	entry := status[providerName]
 	entry.Error = err.Error()
 	entry.Source = source
+	entry.AttemptedAt = time.Now()
 	status[providerName] = entry
 	h.status = status
+}
+
+// recordProviderListingWarning keeps a probe's error field clear while still
+// saying that its answer was not usable. The two are different facts: a failed
+// probe says nothing about the provider right now, and a successful probe with
+// an empty body says the gateway is up but has nothing to serve.
+func (h *configHandler) recordProviderListingWarning(providerName, source, warning string, generation uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.generation != generation {
+		return
+	}
+	status := cloneListingStatus(h.status)
+	entry := status[providerName]
+	entry.Warning = warning
+	entry.AttemptedAt = time.Now()
+	if source != "" {
+		entry.Source = source
+	}
+	status[providerName] = entry
+	h.status = status
+}
+
+// providerRoutes returns every route this provider currently serves, live and
+// stale alike, in the order the live table holds them.
+func (h *configHandler) providerRoutes(providerName string) []effectiveRoute {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	previous := make([]effectiveRoute, 0)
+	for _, route := range h.models {
+		if route.provider.Name == providerName {
+			previous = append(previous, route)
+		}
+	}
+	for _, entry := range h.staleRoutes {
+		if entry.route.provider.Name == providerName {
+			previous = append(previous, entry.route)
+		}
+	}
+	return previous
+}
+
+// keepProviderRoutesOnEmptyListing reports whether the empty answer was
+// overruled by what this provider already serves.
+//
+// It returns true when the routes were left untouched, which is what the caller
+// should do when a gateway that was serving models a moment ago answers with an
+// empty list. When the provider has nothing to keep, it returns false and the
+// empty answer stands: a provider that has never published a model is a real
+// state, not a failure.
+func (h *configHandler) keepProviderRoutesOnEmptyListing(config proxyConfig, provider configProvider,
+	providerName, source string, generation uint64,
+) bool {
+	previous := h.providerRoutes(providerName)
+	if len(previous) == 0 {
+		return false
+	}
+	// A whitelist provider never serves anything it did not get from a listing,
+	// so holding a previous slice back would contradict its own config.
+	if providerModelListWhitelist(provider) {
+		return false
+	}
+	h.recordProviderListingWarning(providerName, source, fmt.Sprintf(
+		"listing returned no models; keeping the previous %d route(s)", len(previous)), generation)
+	return true
 }
 
 func replaceProviderModels(config proxyConfig, models []effectiveRoute, providerName string, replacement []effectiveRoute) []effectiveRoute {
@@ -593,6 +835,31 @@ func staleRoutesOf(routes map[string]staleRoute) []effectiveRoute {
 	out := make([]effectiveRoute, 0, len(routes))
 	for _, entry := range routes {
 		out = append(out, entry.route)
+	}
+	return out
+}
+
+// routesOfProvider narrows a route list to one provider, keeping input order.
+func routesOfProvider(routes []effectiveRoute, providerName string) []effectiveRoute {
+	out := make([]effectiveRoute, 0, len(routes))
+	for _, route := range routes {
+		if route.provider.Name == providerName {
+			out = append(out, route)
+		}
+	}
+	return out
+}
+
+// configModelsOfProvider counts the model rows the config declares for one
+// provider. A provider with none depends entirely on its listing, which is the
+// case the cache exists for.
+func configModelsOfProvider(config proxyConfig, providerName string) []configModel {
+	out := make([]configModel, 0)
+	for _, model := range config.Models {
+		if model.Provider != providerName || model.excluded() {
+			continue
+		}
+		out = append(out, model)
 	}
 	return out
 }
@@ -848,7 +1115,13 @@ func fetchHTTPListing(ctx context.Context, provider configProvider) ([]listingEn
 	if err != nil {
 		return nil, "", err
 	}
-	catalog, err := loadHTTPProxyCatalog(ctx, provider, true)
+	// refresh=true: this is the listing refresh, whose cadence the operator set
+	// with modelListing.refreshInterval. Letting the editor's short-lived catalog
+	// cache answer here would silently override that cadence.
+	//
+	// wait=true is what stops a probe that overlaps another from being reported
+	// to the refresh as a provider error.
+	catalog, err := loadHTTPProxyCatalog(ctx, provider, true, true)
 	if err != nil {
 		return nil, endpoint, err
 	}
