@@ -2,6 +2,8 @@ package commandcode
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -426,13 +428,123 @@ func TestDecodeAlphaPlainTextFinishReason(t *testing.T) {
 	}
 }
 
-func TestDecodeAlphaEmptyStreamStillCloses(t *testing.T) {
-	events := collectSSE(t, "")
-	if len(events) != 3 {
-		t.Fatalf("events = %d, want message_start + message_delta + message_stop", len(events))
+func TestDecodeAlphaEmptyStreamIsAnError(t *testing.T) {
+	for name, transcript := range map[string]string{
+		"empty body": "",
+		"finish only": `{"type":"start"}
+{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":3,"outputTokens":0}}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			sink := newSSESink(rec, "test-model", "msg_test", false, false)
+			err := decodeAlpha(strings.NewReader(transcript), sink, testAlphaTools)
+			var streamErr *alphaStreamError
+			if !errors.As(err, &streamErr) {
+				t.Fatalf("error = %v (%T), want *alphaStreamError", err, err)
+			}
+			if streamErr.Message != "Command Code stream ended with no content" {
+				t.Errorf("message = %q, want the no-content reason", streamErr.Message)
+			}
+			if body := rec.Body.String(); strings.Contains(body, "message_stop") {
+				t.Errorf("an empty stream must not finish the message, got:\n%s", body)
+			}
+		})
 	}
-	if events[0].Event != "message_start" || events[1].Event != "message_delta" || events[2].Event != "message_stop" {
-		t.Errorf("events = %v", events)
+}
+
+func TestDecodeAlphaSurfacesUpstreamErrorPart(t *testing.T) {
+	transcript := `{"type":"start"}
+{"type":"error","error":{"type":"server_error","message":"Tool result is missing for tool call call_req_1_0."}}
+`
+	rec := httptest.NewRecorder()
+	sink := newSSESink(rec, "test-model", "msg_test", false, false)
+	err := decodeAlpha(strings.NewReader(transcript), sink, testAlphaTools)
+	var streamErr *alphaStreamError
+	if !errors.As(err, &streamErr) {
+		t.Fatalf("error = %v (%T), want *alphaStreamError", err, err)
+	}
+	if streamErr.Type != "server_error" || streamErr.Message != "Tool result is missing for tool call call_req_1_0." {
+		t.Errorf("stream error = %+v", streamErr)
+	}
+	if body := rec.Body.String(); strings.Contains(body, "message_stop") {
+		t.Errorf("an error part must not finish the message, got:\n%s", body)
+	}
+}
+
+func TestDecodeAlphaSurfacesErrorTextPart(t *testing.T) {
+	rec := httptest.NewRecorder()
+	sink := newSSESink(rec, "test-model", "msg_test", false, false)
+	err := decodeAlpha(strings.NewReader(`{"type":"error","errorText":"upstream says no"}`+"\n"), sink, testAlphaTools)
+	var streamErr *alphaStreamError
+	if !errors.As(err, &streamErr) {
+		t.Fatalf("error = %v (%T), want *alphaStreamError", err, err)
+	}
+	if streamErr.Message != "upstream says no" {
+		t.Errorf("message = %q, want the errorText", streamErr.Message)
+	}
+}
+
+func TestDecodeAlphaFinishReasonErrorIsAnError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		transcript string
+		want       string
+	}{
+		"with error text": {
+			transcript: `{"type":"start"}
+{"type":"finish-step","finishReason":"error","errorText":"Command Code failed the request"}
+`,
+			want: "Command Code failed the request",
+		},
+		"without error text": {
+			transcript: `{"type":"start"}
+{"type":"finish","finishReason":"error"}
+`,
+			want: "Command Code stream finished with an error",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			sink := newSSESink(rec, "test-model", "msg_test", false, false)
+			err := decodeAlpha(strings.NewReader(tc.transcript), sink, testAlphaTools)
+			var streamErr *alphaStreamError
+			if !errors.As(err, &streamErr) {
+				t.Fatalf("error = %v (%T), want *alphaStreamError", err, err)
+			}
+			if streamErr.Message != tc.want {
+				t.Errorf("message = %q, want %q", streamErr.Message, tc.want)
+			}
+		})
+	}
+}
+
+func TestAlphaStreamFailureMapsUpstreamTypes(t *testing.T) {
+	for _, tc := range []struct{ upstream, want string }{
+		{"server_error", "api_error"},
+		{"internal_error", "api_error"},
+		{"overloaded_error", "overloaded_error"},
+		{"overloaded", "overloaded_error"},
+		{"rate_limit", "rate_limit_error"},
+		{"invalid_request_error", "invalid_request_error"},
+		{"authentication_error", "authentication_error"},
+		{"permission_error", "permission_error"},
+		{"something_new", "api_error"},
+		{"", "api_error"},
+	} {
+		failure := alphaStreamFailure(&alphaStreamError{Type: tc.upstream, Message: "Tool result is missing for tool call call_x."})
+		if failure.Type != tc.want {
+			t.Errorf("type %q -> %q, want %q", tc.upstream, failure.Type, tc.want)
+		}
+		if failure.Message != "Tool result is missing for tool call call_x." {
+			t.Errorf("type %q: message = %q, want the upstream message preserved", tc.upstream, failure.Message)
+		}
+		if failure.Code != "" {
+			t.Errorf("type %q: code = %q, want empty", tc.upstream, failure.Code)
+		}
+	}
+	invalid := alphaStreamFailure(fmt.Errorf("%w: nope", errInvalidToolCall))
+	if invalid.Type != "api_error" || invalid.Code != "INVALID_TOOL_ARGUMENTS" {
+		t.Errorf("invalid tool call failure = %+v, want INVALID_TOOL_ARGUMENTS untouched", invalid)
 	}
 }
 

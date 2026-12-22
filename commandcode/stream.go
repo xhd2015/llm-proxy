@@ -45,6 +45,7 @@ func decodeAlpha(r io.Reader, sink alphaSink, tools []alphaTool) error {
 	pendingTools := make(map[string]struct{})
 	var (
 		sawToolCall bool
+		sawContent  bool
 		stopReason  string
 		usage       usageInfo
 	)
@@ -64,6 +65,7 @@ func decodeAlpha(r io.Reader, sink alphaSink, tools []alphaTool) error {
 					}
 				case "reasoning-delta":
 					if ev.Text != "" {
+						sawContent = true
 						if err := sink.thinkingDelta(ev.ID, ev.Text); err != nil {
 							return err
 						}
@@ -74,6 +76,7 @@ func decodeAlpha(r io.Reader, sink alphaSink, tools []alphaTool) error {
 					}
 				case "text-delta":
 					if ev.Text != "" {
+						sawContent = true
 						if err := sink.textDelta(ev.Text); err != nil {
 							return err
 						}
@@ -93,10 +96,20 @@ func decodeAlpha(r io.Reader, sink alphaSink, tools []alphaTool) error {
 					}
 					delete(pendingTools, ev.ToolCallID)
 					sawToolCall = true
+					sawContent = true
 					if err := sink.toolCall(ev.ToolCallID, ev.ToolName, input); err != nil {
 						return err
 					}
+				case "error":
+					return alphaEventFailure(ev)
 				case "finish-step", "finish":
+					if strings.EqualFold(ev.FinishReason, "error") {
+						message := ev.ErrorText
+						if message == "" {
+							message = "Command Code stream finished with an error"
+						}
+						return &alphaStreamError{Type: "server_error", Message: message}
+					}
 					stopReason = mapFinishReason(ev.FinishReason)
 					raw := ev.Usage
 					if len(raw) == 0 || string(raw) == "null" {
@@ -124,6 +137,13 @@ func decodeAlpha(r io.Reader, sink alphaSink, tools []alphaTool) error {
 		if sawToolCall {
 			stopReason = "tool_use"
 		}
+	}
+	// A stream that ends without a single visible block is not a completion, even
+	// when the upstream closed it as a normal end_turn with zero output tokens.
+	// Reporting it as success returns an empty Anthropic message; the client sees
+	// "model returned no content" and only learns there was no answer.
+	if !sawContent {
+		return &alphaStreamError{Type: "server_error", Message: "Command Code stream ended with no content"}
 	}
 	if stopReason == "" {
 		stopReason = "end_turn"

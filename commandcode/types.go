@@ -218,6 +218,55 @@ type alphaEvent struct {
 	RawFinishReason string          `json:"rawFinishReason"`
 	Usage           json.RawMessage `json:"usage"`
 	TotalUsage      json.RawMessage `json:"totalUsage"`
+
+	// error: Command Code reports a rejected request as
+	// {"type":"error","error":{"type":"server_error","message":"..."}} on an
+	// HTTP 200 stream. errorText is the AI SDK UI stream spelling.
+	Error     json.RawMessage `json:"error"`
+	ErrorText string          `json:"errorText"`
+}
+
+// alphaStreamError is a failure carried inside the /alpha/generate stream.
+//
+// An HTTP 200 stream can hold an error part instead of a completion. The handler
+// must surface it as an Anthropic error: ignoring it would turn a rejected request
+// into an empty successful completion, which a client reports as "model returned
+// no content".
+type alphaStreamError struct {
+	Type    string
+	Message string
+}
+
+func (e *alphaStreamError) Error() string { return e.Message }
+
+// alphaEventFailure decodes the error part's type and message. The object form is
+// what Command Code sends; errorText covers the AI SDK UI stream spelling.
+func alphaEventFailure(ev alphaEvent) *alphaStreamError {
+	failure := &alphaStreamError{Type: "server_error", Message: "Command Code stream error"}
+	raw := bytes.TrimSpace(ev.Error)
+	if len(raw) > 0 {
+		var object struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(raw, &object); err == nil {
+			if object.Type != "" {
+				failure.Type = object.Type
+			}
+			if object.Message != "" {
+				failure.Message = object.Message
+			}
+		} else {
+			var text string
+			if json.Unmarshal(raw, &text) == nil && text != "" {
+				failure.Message = text
+			}
+		}
+	}
+	if failure.Message == "Command Code stream error" && ev.ErrorText != "" {
+		failure.Message = ev.ErrorText
+	}
+	return failure
 }
 
 // alphaUsage is the AI SDK usage payload, mapped onto Anthropic token counters.

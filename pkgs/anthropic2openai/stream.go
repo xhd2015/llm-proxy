@@ -361,6 +361,13 @@ func (s *anthropicToResponsesState) finalize() [][]byte {
 	if s.completed {
 		return nil
 	}
+	// A completed Anthropic message with zero content is not a useful answer. The
+	// upstream may still have closed it as a normal message_stop (an error it could
+	// not report, or an empty completion); emitting response.completed would hand
+	// the client a successful response with nothing in it.
+	if !s.hasSubstantiveOutput() {
+		return s.failedEvent("Upstream Anthropic stream completed with no content", "empty_response")
+	}
 	events := s.ensureResponseStarted()
 
 	// Close out any blocks that are still open (in index order).

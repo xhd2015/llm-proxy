@@ -1,6 +1,10 @@
 package anthropic2openai
 
 import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -426,6 +430,12 @@ func TestFinalEventWithoutBlankLineIsProcessed(t *testing.T) {
 func TestErrorAfterMessageStopDoesNotEmitSecondTerminalEvent(t *testing.T) {
 	input := "event: message_start\n" +
 		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_terminal\"}}\n\n" +
+		"event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" +
+		"event: content_block_stop\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
 		"event: message_stop\n" +
 		"data: {\"type\":\"message_stop\"}\n\n" +
 		"event: error\n" +
@@ -447,5 +457,66 @@ func TestErrorEventBecomesFailed(t *testing.T) {
 	merged := runStream(t, input)
 	if !containsAll(merged, "event: response.failed", "boom") {
 		t.Fatalf("merged = %s", merged)
+	}
+}
+
+func TestEmptyCompletedStreamFails(t *testing.T) {
+	input := "event: message_start\n" +
+		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_empty\",\"model\":\"claude\",\"usage\":{\"input_tokens\":4}}}\n\n" +
+		"event: message_delta\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n" +
+		"event: message_stop\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+	merged := runStream(t, input)
+	if !containsAll(merged, "event: response.failed", "empty_response", "Upstream Anthropic stream completed with no content") {
+		t.Fatalf("merged = %s, want response.failed for an empty completion", merged)
+	}
+	if contains(merged, "event: response.completed") {
+		t.Fatalf("must not complete an empty stream: %s", merged)
+	}
+}
+
+func TestEmptyJSONMessageFails(t *testing.T) {
+	merged := renderMessageEvents(t, map[string]any{
+		"id": "msg_json_empty", "type": "message", "role": "assistant", "model": "claude",
+		"content": []any{}, "stop_reason": "end_turn",
+	})
+	if !containsAll(merged, "event: response.failed", "empty_response") {
+		t.Fatalf("merged = %s, want response.failed for an empty message", merged)
+	}
+	if contains(merged, "event: response.completed") {
+		t.Fatalf("must not complete an empty message: %s", merged)
+	}
+}
+
+func TestBridgeHandlerTurnsAnthropicErrorIntoResponseFailed(t *testing.T) {
+	const upstreamMessage = "Tool result is missing for tool call call_x."
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			t.Errorf("inner path = %q, want /v1/messages", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":%q}}\n\n", upstreamMessage)
+	})
+	server := httptest.NewServer(BridgeHandler(inner, BridgeOptions{DefaultMaxTokens: 1024}))
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(
+		`{"model":"m","max_output_tokens":1024,"stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := string(body)
+	if !containsAll(merged, "event: response.failed", "api_error", upstreamMessage) {
+		t.Fatalf("bridged error = %s, want response.failed with the upstream message", merged)
+	}
+	if contains(merged, "event: response.completed") {
+		t.Fatalf("must not complete: %s", merged)
 	}
 }

@@ -110,7 +110,8 @@ func postMessages(t *testing.T, url, body string) (*http.Response, string) {
 }
 
 func TestProxySendsDetectedCLIVersion(t *testing.T) {
-	up, upstream := newUpstream(t, http.StatusOK, `{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":1}}
+	up, upstream := newUpstream(t, http.StatusOK, `{"type":"text-delta","text":"hi"}
+{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":1}}
 `)
 	source := NewVersionSource("")
 	source.Run = func(context.Context, string) (string, error) { return "1.93.6", nil }
@@ -278,6 +279,62 @@ func TestProxyInvalidToolCallTerminatesResponse(t *testing.T) {
 				t.Errorf("got status %d and error %+v, want 502 with INVALID_TOOL_ARGUMENTS", resp.StatusCode, failure)
 			}
 		})
+	}
+}
+
+func TestProxyUpstreamStreamErrorTerminatesResponse(t *testing.T) {
+	const transcript = `{"type":"start"}
+{"type":"error","error":{"type":"server_error","message":"Tool result is missing for tool call call_x."}}
+`
+	const wantMessage = "Tool result is missing for tool call call_x."
+	_, upstream := newUpstream(t, http.StatusOK, transcript)
+	proxy := newTestProxy(t, upstream.URL)
+
+	resp, body := postMessages(t, proxy.URL, `{"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+	events := parseSSE(t, body)
+	if resp.StatusCode != http.StatusOK || len(events) != 1 || events[0].Event != "error" {
+		t.Fatalf("got status %d and events %v, want only an SSE error", resp.StatusCode, events)
+	}
+	failure := events[0].Data["error"].(map[string]any)
+	if failure["type"] != "api_error" || failure["message"] != wantMessage {
+		t.Errorf("SSE error = %v, want api_error with the upstream message", failure)
+	}
+
+	resp, body = postMessages(t, proxy.URL, `{"model":"m","messages":[{"role":"user","content":"hello"}]}`)
+	var envelope anthropicErrorEnvelope
+	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || envelope.Type != "error" || envelope.Error.Type != "api_error" || envelope.Error.Message != wantMessage {
+		t.Errorf("got status %d and error %+v, want 502 api_error with the upstream message", resp.StatusCode, envelope)
+	}
+}
+
+func TestProxyEmptyStreamTerminatesResponse(t *testing.T) {
+	const transcript = `{"type":"start"}
+{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":3,"outputTokens":0}}
+`
+	const wantMessage = "Command Code stream ended with no content"
+	_, upstream := newUpstream(t, http.StatusOK, transcript)
+	proxy := newTestProxy(t, upstream.URL)
+
+	resp, body := postMessages(t, proxy.URL, `{"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+	events := parseSSE(t, body)
+	if resp.StatusCode != http.StatusOK || len(events) != 1 || events[0].Event != "error" {
+		t.Fatalf("got status %d and events %v, want only an SSE error", resp.StatusCode, events)
+	}
+	failure := events[0].Data["error"].(map[string]any)
+	if failure["type"] != "api_error" || failure["message"] != wantMessage {
+		t.Errorf("SSE error = %v, want api_error with the no-content message", failure)
+	}
+
+	resp, body = postMessages(t, proxy.URL, `{"model":"m","messages":[{"role":"user","content":"hello"}]}`)
+	var envelope anthropicErrorEnvelope
+	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || envelope.Type != "error" || envelope.Error.Type != "api_error" || envelope.Error.Message != wantMessage {
+		t.Errorf("got status %d and error %+v, want 502 api_error with the no-content message", resp.StatusCode, envelope)
 	}
 }
 
