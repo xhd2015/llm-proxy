@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -410,6 +411,9 @@ func validateProxyConfig(config proxyConfig) ([]effectiveRoute, error) {
 			for _, name := range authFields {
 				failures = append(failures, fmt.Errorf("%s: %s is only supported by http-proxy providers", where, name))
 			}
+			if provider.HostHeader != "" {
+				failures = append(failures, fmt.Errorf("%s: hostHeader is only supported by http-proxy providers", where))
+			}
 		} else {
 			if len(authFields) > 1 {
 				failures = append(failures, fmt.Errorf("%s: token, tokenFile, and dummyToken are mutually exclusive; set only one", where))
@@ -425,6 +429,9 @@ func validateProxyConfig(config proxyConfig) ([]effectiveRoute, error) {
 				if field.value != "" && strings.TrimSpace(field.value) != field.value {
 					failures = append(failures, fmt.Errorf("%s: %s must not have surrounding whitespace", where, field.name))
 				}
+			}
+			if err := validateUpstreamHostHeader(provider.HostHeader); err != nil {
+				failures = append(failures, fmt.Errorf("%s: invalid hostHeader: %w", where, err))
 			}
 		}
 		if !provider.Subscription && provider.BaseURL == "" {
@@ -1147,6 +1154,36 @@ func validateProviderCredential(provider configProvider, cred configCredential, 
 	return failures
 }
 
+// validateUpstreamHostHeader checks the optional Host override without
+// resolving DNS. It accepts a bare host or host:port so the override cannot
+// smuggle whitespace, path, or credential components into the header.
+func validateUpstreamHostHeader(value string) error {
+	if value == "" {
+		return nil
+	}
+	if strings.TrimSpace(value) != value {
+		return fmt.Errorf("must not have surrounding whitespace")
+	}
+	if strings.ContainsAny(value, "/\\@?#\r\n\t ") {
+		return fmt.Errorf("must be a host or host:port")
+	}
+	host := value
+	if h, port, err := net.SplitHostPort(value); err == nil {
+		host = h
+		if n, convErr := strconv.Atoi(port); convErr != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("port must be 1-65535")
+		}
+	} else if strings.HasPrefix(value, "[") || strings.Count(value, ":") > 1 {
+		return fmt.Errorf("must be a valid host or [ipv6]:port")
+	} else if strings.Contains(value, ":") {
+		return fmt.Errorf("must be a valid host:port")
+	}
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("host is required")
+	}
+	return nil
+}
+
 func credentialSelectionWarnings(config proxyConfig) []configDiagnostic {
 	var warnings []configDiagnostic
 	for i, provider := range config.Providers {
@@ -1326,14 +1363,14 @@ func buildProviderProtocolHandler(route effectiveRoute, endpoint string, logger 
 		}
 		if provider.Quota == nil {
 			// Legacy http-proxy: one selected credential, no pool, no body pre-read.
-			return newProxyWithOptions(target, map[string]string{route.clientModelName: route.providerModelName}, false, proxyOptions{stripPathPrefix: "/v1", fullLogger: logger, staticAuthorization: httpProxyStaticToken(provider), authorizationFile: provider.TokenFile, providerName: provider.Name, sessionHeader: provider.SessionHeader, sessionHeaderSources: append([]string(nil), provider.SessionHeaderSources...)}), nil
+			return newProxyWithOptions(target, map[string]string{route.clientModelName: route.providerModelName}, false, proxyOptions{stripPathPrefix: "/v1", fullLogger: logger, staticAuthorization: httpProxyStaticToken(provider), authorizationFile: provider.TokenFile, providerName: provider.Name, sessionHeader: provider.SessionHeader, sessionHeaderSources: append([]string(nil), provider.SessionHeaderSources...), hostHeader: provider.HostHeader}), nil
 		}
 		pool, err := quotaPoolFor(provider)
 		if err != nil {
 			return nil, err
 		}
 		runtime := quotaRuntimeFor(provider, pool)
-		proxy := newProxyWithOptions(target, map[string]string{route.clientModelName: route.providerModelName}, false, proxyOptions{stripPathPrefix: "/v1", fullLogger: logger, providerName: provider.Name, sessionHeader: quotaSessionHeader(provider), sessionHeaderSources: append([]string(nil), provider.SessionHeaderSources...), quota: runtime})
+		proxy := newProxyWithOptions(target, map[string]string{route.clientModelName: route.providerModelName}, false, proxyOptions{stripPathPrefix: "/v1", fullLogger: logger, providerName: provider.Name, sessionHeader: quotaSessionHeader(provider), sessionHeaderSources: append([]string(nil), provider.SessionHeaderSources...), hostHeader: provider.HostHeader, quota: runtime})
 		return quotaProxyHandler(proxy), nil
 	case "grok":
 		return grokapi.NewHandler(grokapi.HandlerOpts{Home: provider.Home, BaseURL: provider.BaseURL, Endpoint: endpoint, Logf: logger.Printf})

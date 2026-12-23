@@ -17,9 +17,10 @@ const MaxBytes = 1 << 20
 
 // Endpoint is trusted backend input. Never include Token in a UI payload or logs.
 type Endpoint struct {
-	URL   string
-	Token string `json:"-"`
-	Auth  string
+	URL        string
+	Token      string `json:"-"`
+	Auth       string
+	HostHeader string `json:"-"`
 }
 
 func (e Endpoint) String() string   { return SafeURL(e.URL) + " (" + e.Auth + ")" }
@@ -115,6 +116,9 @@ func (c *Client) Fetch(ctx context.Context, e Endpoint) (Catalog, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.URL, nil)
 	if err != nil {
 		return Catalog{}, errors.New("invalid catalog request")
+	}
+	if e.HostHeader != "" {
+		req.Host = e.HostHeader
 	}
 	req.Header.Set("Accept", "application/json")
 	if e.Token != "" {

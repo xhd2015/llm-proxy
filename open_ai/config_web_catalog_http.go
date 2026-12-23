@@ -44,9 +44,10 @@ type httpProxyProbe struct {
 }
 
 type httpProxyEndpoint struct {
-	URL   string
-	Token string
-	Auth  string
+	URL        string
+	Token      string
+	Auth       string
+	HostHeader string
 }
 
 type httpProxyCachedCatalog struct {
@@ -109,7 +110,7 @@ func httpProxyTarget(provider configProvider) (httpProxyEndpoint, error) {
 		return httpProxyEndpoint{}, err
 	}
 	applySelectedCredential(&provider)
-	target := httpProxyEndpoint{URL: endpoint, Auth: httpProxyAuthKind(provider)}
+	target := httpProxyEndpoint{URL: endpoint, Auth: httpProxyAuthKind(provider), HostHeader: provider.HostHeader}
 	if provider.TokenFile != "" {
 		target.Token, err = readHTTPProxyTokenFile(provider.TokenFile)
 		if err != nil {
@@ -135,7 +136,7 @@ func loadHTTPProxyCatalog(ctx context.Context, provider configProvider, refresh,
 	if err != nil {
 		return httpProxyCachedCatalog{}, err
 	}
-	key := fmt.Sprintf("%s\x00%x", target.URL, sha256.Sum256([]byte(target.Token)))
+	key := fmt.Sprintf("%s\x00%s\x00%x", target.URL, target.HostHeader, sha256.Sum256([]byte(target.Token)))
 	httpProxyCatalogCache.Lock()
 	if !refresh {
 		if entry, ok := httpProxyCatalogCache.entries[key]; ok && time.Now().Before(entry.expires) {
@@ -185,7 +186,7 @@ func loadHTTPProxyCatalog(ctx context.Context, provider configProvider, refresh,
 }
 
 func fetchHTTPProxyCatalog(ctx context.Context, target httpProxyEndpoint) (httpProxyCachedCatalog, error) {
-	cat, err := (&modelcatalog.Client{}).Fetch(ctx, modelcatalog.Endpoint{URL: target.URL, Token: target.Token, Auth: target.Auth})
+	cat, err := (&modelcatalog.Client{}).Fetch(ctx, modelcatalog.Endpoint{URL: target.URL, Token: target.Token, Auth: target.Auth, HostHeader: target.HostHeader})
 	if err != nil {
 		return httpProxyCachedCatalog{}, err
 	}

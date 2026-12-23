@@ -48,6 +48,7 @@ type proxyOptions struct {
 	providerName                string
 	sessionHeader               string
 	sessionHeaderSources        []string
+	hostHeader                  string
 	quota                       *quotaRuntime
 	// responseHeaderTimeout overrides defaultResponseHeaderTimeout for this
 	// proxy. Zero keeps the default.
@@ -115,6 +116,9 @@ func newProxyWithOptions(target *url.URL, modelMap map[string]string, verbose bo
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
 		req.Host = target.Host
+		if opts.hostHeader != "" {
+			req.Host = opts.hostHeader
+		}
 
 		req.URL.Path = rewriteProxyPath(target.Path, opts.stripPathPrefix, req.URL.Path)
 		req.URL.RawPath = ""

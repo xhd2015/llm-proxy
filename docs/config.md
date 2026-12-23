@@ -115,6 +115,12 @@ from `sessionHeaderSources` (default `x-dsh-session-id`, `X-Session-Id`,
 `x-dsh-session-id` plus `x-agent-runner`; the proxy maps only the session id
 onto the provider header. It does not invent a session id when none arrived.
 
+An `http-proxy` provider may set `hostHeader` to override the upstream HTTP
+`Host` header while connections still go to `baseUrl`. This lets a forwarded
+port use a local base URL such as `http://127.0.0.1:31120/compass-api/v1` while
+the upstream routes requests by hostname. The override also applies to the
+provider's `GET {baseUrl}/models` listing; omit it to keep the `baseUrl` host.
+
 Variants cannot change `protocol` or `providerModelName`. An OpenAI Responses
 route exports to Codex directly; an Anthropic route requires `anthropic2openai`
 when a Responses client needs it. Do not add an adapter to a native Responses route.

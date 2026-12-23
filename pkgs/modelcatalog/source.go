@@ -47,12 +47,16 @@ type Provider struct {
 	// id (for example OpenCode Go's x-opencode-session). When set, the proxy
 	// copies the first nonempty incoming header from SessionHeaderSources
 	// (default includes x-dsh-session-id) onto that name. It does not invent an id.
-	SessionHeader        string       `json:"sessionHeader,omitempty"`
-	SessionHeaderSources []string     `json:"sessionHeaderSources,omitempty"`
-	Token                string       `json:"token,omitempty"`
-	TokenFile            string       `json:"tokenFile,omitempty"`
-	DummyToken           string       `json:"dummyToken,omitempty"`
-	Credentials          []Credential `json:"credentials,omitempty"`
+	SessionHeader        string   `json:"sessionHeader,omitempty"`
+	SessionHeaderSources []string `json:"sessionHeaderSources,omitempty"`
+	// HostHeader overrides the upstream HTTP Host header while connections
+	// still go to BaseURL. Useful when a tunnel forwards to a local listener
+	// but the upstream routes by hostname. Official http-proxy providers only.
+	HostHeader  string       `json:"hostHeader,omitempty"`
+	Token       string       `json:"token,omitempty"`
+	TokenFile   string       `json:"tokenFile,omitempty"`
+	DummyToken  string       `json:"dummyToken,omitempty"`
+	Credentials []Credential `json:"credentials,omitempty"`
 	// Quota opts an http-proxy provider into the quota pool. The source names
 	// the allowance reader (for example "opencode-go"); without it the provider
 	// keeps the legacy single-credential behavior.
@@ -103,21 +107,22 @@ type TokenReference struct {
 
 // Source is a backend-only snapshot. JSON and diagnostic formatting do not expose credentials.
 type Source struct {
-	Path      string         `json:"-"`
-	Name      string         `json:"name"`
-	BaseURL   string         `json:"base_url"`
-	Protocol  string         `json:"protocol"`
-	Reference TokenReference `json:"credential_reference"`
-	token     string
-	auth      string
-	overrides map[string]Reasoning
+	Path       string         `json:"-"`
+	Name       string         `json:"name"`
+	BaseURL    string         `json:"base_url"`
+	Protocol   string         `json:"protocol"`
+	HostHeader string         `json:"host_header,omitempty"`
+	Reference  TokenReference `json:"credential_reference"`
+	token      string
+	auth       string
+	overrides  map[string]Reasoning
 }
 
 func (s Source) String() string   { return s.Name + " (" + SafeURL(s.BaseURL) + ")" }
 func (s Source) GoString() string { return s.String() }
 func (s Source) Endpoint() (Endpoint, error) {
 	u, err := ModelURL(s.BaseURL)
-	return Endpoint{URL: u, Token: s.token, Auth: s.auth}, err
+	return Endpoint{URL: u, Token: s.token, Auth: s.auth, HostHeader: s.HostHeader}, err
 }
 func (s Source) Reasoning(m Model) Reasoning {
 	r := m.Reasoning()
@@ -230,7 +235,7 @@ func ReadSource(path, name string) (Source, error) {
 	if n > 1 {
 		return Source{}, errors.New("model source has conflicting authentication fields")
 	}
-	s := Source{Path: path, Name: name, BaseURL: p.BaseURL, Protocol: p.Protocol, Reference: TokenReference{}, overrides: map[string]Reasoning{}}
+	s := Source{Path: path, Name: name, BaseURL: p.BaseURL, Protocol: p.Protocol, HostHeader: p.HostHeader, Reference: TokenReference{}, overrides: map[string]Reasoning{}}
 	switch {
 	case p.TokenFile != "":
 		f, err := expandPath(p.TokenFile)
