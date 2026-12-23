@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	logutil "github.com/xhd2015/llm-proxy/log"
@@ -48,6 +49,43 @@ type proxyOptions struct {
 	sessionHeader               string
 	sessionHeaderSources        []string
 	quota                       *quotaRuntime
+	// responseHeaderTimeout overrides defaultResponseHeaderTimeout for this
+	// proxy. Zero keeps the default.
+	responseHeaderTimeout time.Duration
+}
+
+// defaultResponseHeaderTimeout bounds how long a proxy waits for an upstream's
+// response headers. A provider that accepts the connection and never answers
+// (or answers long after the request was written) otherwise holds the entry
+// open until the client gives up, and a provider-side stall surfaces as a
+// client timeout instead of an upstream error. Three minutes sits below
+// deepseek-harness-go's four-minute bound, so a proxied request fails here
+// with 504 upstream_timeout rather than waiting for the client.
+const defaultResponseHeaderTimeout = 3 * time.Minute
+
+var (
+	defaultUpstreamTransportOnce sync.Once
+	defaultUpstreamTransport     *http.Transport
+)
+
+// upstreamTransport returns the transport a proxy uses to reach its upstream.
+// The production default is shared (as http.DefaultTransport was) so every
+// provider keeps one connection pool; an override — a test's short bound —
+// gets its own clone.
+func upstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	if responseHeaderTimeout == defaultResponseHeaderTimeout {
+		defaultUpstreamTransportOnce.Do(func() {
+			defaultUpstreamTransport = cloneUpstreamTransport(responseHeaderTimeout)
+		})
+		return defaultUpstreamTransport
+	}
+	return cloneUpstreamTransport(responseHeaderTimeout)
+}
+
+func cloneUpstreamTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = responseHeaderTimeout
+	return transport
 }
 
 // defaultSessionHeaderSources are copied onto sessionHeader when the client
@@ -103,6 +141,11 @@ func newProxyWithOptions(target *url.URL, modelMap map[string]string, verbose bo
 		modelCapabilities:       opts.modelCapabilities,
 		verbose:                 verbose,
 	}
+	headerTimeout := opts.responseHeaderTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = defaultResponseHeaderTimeout
+	}
+	base.Transport = upstreamTransport(headerTimeout)
 	if opts.quota != nil {
 		proxy.Transport = quotaTransport(base, opts.quota)
 	} else {
