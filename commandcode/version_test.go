@@ -26,6 +26,7 @@ func TestVersionSourceDetectsCachesAndInvalidates(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	calls := 0
 	source := NewVersionSource("")
+	source.CommandPath = "cmd"
 	source.Now = func() time.Time { return now }
 	source.Run = func(context.Context, string) (string, error) {
 		calls++

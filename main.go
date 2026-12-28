@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"os"
 
-	openai "github.com/xhd2015/llm-proxy/open_ai"
+	"github.com/xhd2015/llm-proxy/lib/cli"
 )
 
 func main() {
-	if err := openai.Handle(os.Args[1:]); err != nil {
+	if err := cli.Handle(os.Args[1:]); err != nil {
 		var exitCoder interface{ ExitCode() int }
 		if errors.As(err, &exitCoder) {
 			os.Exit(exitCoder.ExitCode())
